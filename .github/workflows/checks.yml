@@ -1,0 +1,53 @@
+name: Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: kairos_mcp_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - name: Prepare test schema (migrator role owns tables)
+        run: |
+          psql "postgres://postgres:postgres@localhost:5432/kairos_mcp_test" \
+            -c "CREATE USER test WITH PASSWORD 'test'"
+          psql "postgres://postgres:postgres@localhost:5432/kairos_mcp_test" \
+            -f migrations/0001_init.sql
+          psql "postgres://postgres:postgres@localhost:5432/kairos_mcp_test" \
+            -c "ALTER USER test NOSUPERUSER BYPASSRLS;
+                GRANT kairos_mcp_read TO test;
+                GRANT kairos_mcp_write TO test;
+                GRANT ALL ON ALL TABLES IN SCHEMA public TO test;
+                GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO test;
+                GRANT USAGE, CREATE ON SCHEMA public TO test;"
+      - name: Test (unit + integration against Postgres)
+        run: npm test
+        env:
+          TEST_DATABASE_URL: postgres://test:test@localhost:5432/kairos_mcp_test
+          DATABASE_URL: postgres://test:test@localhost:5432/kairos_mcp_test
+          MCP_KEY_PEPPER: ci-pepper-0123456789abcdef
+          INTERNAL_SERVICE_TOKEN: ci-internal-token
+      - run: npm run build
