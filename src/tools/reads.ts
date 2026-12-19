@@ -21,7 +21,7 @@ import type pg from 'pg';
  * integer minor units with a currency code; all balances/P&L simulated.
  */
 
-const READ_GROUPS = ['group:reads', 'group:all'];
+const READ_GROUPS = ['group:reads'];
 
 type Handler = (ctx: FirmContext, client: pg.PoolClient, input: never) => Promise<ToolResult>;
 

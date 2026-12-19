@@ -15,7 +15,7 @@ import type pg from 'pg';
  * refund, delete user, impersonate, roles, key management, personal data
  * export, trader contact, orders.
  */
-const GROUPS = ['group:proposals', 'group:all'];
+const GROUPS = ['group:proposals'];
 
 type Handler = (ctx: FirmContext, client: pg.PoolClient, input: never) => Promise<ToolResult>;
 function tool(def: Omit<Parameters<typeof registerTool>[0], 'handler' | 'inputSchema'> & { schema: z.ZodTypeAny; handler: Handler }) {
@@ -286,7 +286,7 @@ tool({
   name: 'withdraw_proposal',
   tier: 'L',
   description: 'Withdraw a pending proposal the assistant made.',
-  scopeGroups: ['group:actions', 'group:proposals', 'group:all'],
+  scopeGroups: ['group:actions', 'group:proposals'],
   rateClass: 'action',
   schema: z.object({ proposal_ref: refString('prp'), note: z.string().max(500).optional(), ...idempotencySchema }),
   refInputs: { proposal_ref: 'proposal' },

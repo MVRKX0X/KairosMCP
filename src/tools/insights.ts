@@ -11,7 +11,7 @@ import type pg from 'pg';
  * computations over the firm's own data. Findings carry evidence refs, a
  * score and a plain reason — never a free-form opinion, never trading advice.
  */
-const GROUPS = ['group:insights', 'group:reads', 'group:all'];
+const GROUPS = ['group:insights'];
 
 type Handler = (ctx: FirmContext, client: pg.PoolClient, input: never) => Promise<ToolResult>;
 function tool(def: Omit<Parameters<typeof registerTool>[0], 'handler' | 'inputSchema'> & { schema: z.ZodTypeAny; handler: Handler }) {

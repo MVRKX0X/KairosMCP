@@ -1,9 +1,15 @@
 import type pg from 'pg';
-import { withFirmWrite } from './pool.js';
+import { randomUUID } from 'node:crypto';
+import { withFirmWrite, adminPool } from './pool.js';
+import { writeAudit } from './audit.js';
 import { fingerprint } from '../lib/refs.js';
 import { conflict, notFound, McpError } from '../lib/errors.js';
 import { newRef } from '../lib/refs.js';
 import { EXPIRY_HOURS } from './executor.js';
+
+/** Pending-proposal outstanding caps (spec 7.1). */
+export const PENDING_CAP_PER_KEY = 50;
+export const PENDING_CAP_PER_FIRM = 100;
 
 /**
  * Approval queue store (spec section 5). Proposals are created pending,
@@ -134,6 +140,18 @@ export async function createProposal(
       [input.keyId, input.idempotencyKey],
     );
     if (prev.rows[0]) return { row: prev.rows[0], reused: true };
+  }
+
+  // Outstanding-pending caps (spec 7.1): 50 pending per key, 100 per firm.
+  const caps = await client.query<{ key_pending: string; firm_pending: string }>(
+    `SELECT count(*) FILTER (WHERE key_id = $1) AS key_pending, count(*) AS firm_pending
+       FROM partner_proposals WHERE firm_id = $2 AND state = 'pending'`,
+    [input.keyId, input.firmId],
+  );
+  const keyPending = Number(caps.rows[0]?.key_pending ?? 0);
+  const firmPending = Number(caps.rows[0]?.firm_pending ?? 0);
+  if (keyPending >= PENDING_CAP_PER_KEY || firmPending >= PENDING_CAP_PER_FIRM) {
+    throw new McpError('rate_limited', 'pending proposal cap reached', 429, 300);
   }
 
   const { snapshot, fingerprint: fp } = await computePrecondition(
@@ -296,14 +314,49 @@ export async function decideProposal(
   return { row: decided.rows[0] };
 }
 
-/** Expiry sweeper (spec 5.4): run every 5 minutes by the main app or cron. */
-export async function expireSweep(firmId: string): Promise<number> {
+/**
+ * Expiry sweep (spec 5.4): set every past-due pending proposal to expired
+ * and write one audit row per expired proposal. Scheduled in-process every
+ * 5 minutes from index.ts; the internal endpoint triggers it manually.
+ * Returns the expired rows.
+ */
+export async function expireSweep(firmId: string): Promise<ExpiredProposal[]> {
   return withFirmWrite(firmId, async (client) => {
-    const r = await client.query(
+    const r = await client.query<{ id: string; proposal_ref: string; key_id: string; kind: string }>(
       `UPDATE partner_proposals SET state = 'expired', version = version + 1
-        WHERE firm_id = $1 AND state = 'pending' AND expires_at < now()`,
+        WHERE firm_id = $1 AND state = 'pending' AND expires_at < now()
+        RETURNING id, proposal_ref, key_id, kind`,
       [firmId],
     );
-    return r.rowCount ?? 0;
+    for (const row of r.rows) {
+      await writeAudit(
+        client,
+        { firmId, keyId: row.key_id, ip: null, userAgent: 'mcp-sweeper', requestId: randomUUID() },
+        {
+          kind: 'proposal_event',
+          outcome: 'stale',
+          errorCode: 'expired',
+          proposalRef: row.proposal_ref,
+          params: { proposal: row.proposal_ref, kind: row.kind },
+        },
+      );
+    }
+    return r.rows;
   });
+}
+
+export interface ExpiredProposal {
+  id: string;
+  proposal_ref: string;
+  key_id: string;
+  kind: string;
+}
+
+/** Find every firm that has at least one past-due pending proposal. */
+export async function firmsWithExpiredProposals(): Promise<string[]> {
+  const r = await adminPool.query<{ firm_id: string }>(
+    `SELECT DISTINCT firm_id FROM partner_proposals
+      WHERE state = 'pending' AND expires_at < now()`,
+  );
+  return r.rows.map((row) => row.firm_id);
 }

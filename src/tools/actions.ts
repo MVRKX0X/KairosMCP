@@ -13,7 +13,7 @@ import type pg from 'pg';
  * possible. None of them touches accounts, prop_*, profiles, money, or any
  * trader-visible state.
  */
-const GROUPS = ['group:actions', 'group:all'];
+const GROUPS = ['group:actions'];
 
 type Handler = (ctx: FirmContext, client: pg.PoolClient, input: never) => Promise<ToolResult>;
 function tool(def: Omit<Parameters<typeof registerTool>[0], 'handler' | 'inputSchema'> & { schema: z.ZodTypeAny; handler: Handler }) {

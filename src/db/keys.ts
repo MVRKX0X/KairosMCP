@@ -174,6 +174,26 @@ export async function recordAuthFailure(keyId: string | null, ip: string | null)
     if (ip) {
       // Security-log the failed attempt with its source (spec 6.3).
       console.warn(JSON.stringify({ event: 'mcp_auth_failure', key_id: keyId ?? 'unknown', ip }));
+      // Spec 7.1: 10 failed authentications per minute per IP, then a
+      // 15 minute block for that IP.
+      const ipStr = ip.slice(0, 64);
+      const minute = Math.floor(Date.now() / 60_000);
+      const c = await adminPool.query<{ count: number }>(
+        `INSERT INTO mcp_rate_counters (bucket, count, window_end)
+           VALUES ($1, 1, now() + interval '2 minutes')
+         ON CONFLICT (bucket) DO UPDATE SET count = mcp_rate_counters.count + 1
+         RETURNING count`,
+        [`authfail:ip:${ipStr}:${minute}`],
+      );
+      if ((c.rows[0]?.count ?? 0) >= 10) {
+        await adminPool.query(
+          `INSERT INTO mcp_rate_counters (bucket, count, window_end)
+             VALUES ($1, 1, now() + interval '15 minutes')
+           ON CONFLICT (bucket) DO UPDATE
+             SET window_end = GREATEST(mcp_rate_counters.window_end, now() + interval '15 minutes')`,
+          [`authblock:ip:${ipStr}`],
+        );
+      }
     }
     if (keyId) {
       const r = await adminPool.query<{ n: number }>(
@@ -195,6 +215,19 @@ export async function recordAuthFailure(keyId: string | null, ip: string | null)
     }
   } catch {
     // never block on failure accounting
+  }
+}
+
+/** True while an IP is inside its 15 minute failed-auth block (spec 7.1). */
+export async function isIpBlocked(ip: string): Promise<boolean> {
+  try {
+    const r = await adminPool.query(
+      `SELECT 1 FROM mcp_rate_counters WHERE bucket = $1 AND window_end > now() LIMIT 1`,
+      [`authblock:ip:${ip.slice(0, 64)}`],
+    );
+    return (r.rowCount ?? 0) > 0;
+  } catch {
+    return false;
   }
 }
 

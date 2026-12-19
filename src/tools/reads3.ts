@@ -14,8 +14,8 @@ import type pg from 'pg';
 /** Read tools, part 3: alerts, rewards queue, work items, connections,
  * audit trail, approval status (spec 3.2 and 3.6). */
 
-const READ_GROUPS = ['group:reads', 'group:all'];
-const APPROVAL_GROUPS = ['group:approval_status', 'group:reads', 'group:all'];
+const READ_GROUPS = ['group:reads'];
+const APPROVAL_GROUPS = ['group:approval_status'];
 
 type Handler = (ctx: FirmContext, client: pg.PoolClient, input: never) => Promise<ToolResult>;
 function tool(def: Omit<Parameters<typeof registerTool>[0], 'handler' | 'inputSchema'> & { schema: z.ZodTypeAny; handler: Handler }) {

@@ -67,6 +67,18 @@ export const kindOfRef = (ref: string): RefKind | null => {
   return prefix ? (KIND_FROM_PREFIX[prefix] ?? null) : null;
 };
 
+/**
+ * Extract every firm-scoped ref contained in a serialised payload. Used by
+ * the layer-4 post-condition check (spec 2.5, T8): each ref found in a tool
+ * result must independently resolve to this firm, regardless of how the row
+ * was fetched.
+ */
+const REF_PATTERN = /\b(?:trd|acc|rwd|vio|flg|alr|rep|prp|tsk|tir)_[a-z2-7]{20}\b/g;
+export const collectRefs = (payload: unknown): string[] => {
+  const text = JSON.stringify(payload) ?? '';
+  return [...new Set(text.match(REF_PATTERN) ?? [])];
+};
+
 /** HMAC-SHA-256 of a key secret with the server-side pepper (spec 4.3). */
 export const hmacSecret = (secret: string, pepper: string): Buffer =>
   createHmac('sha256', pepper).update(secret).digest();

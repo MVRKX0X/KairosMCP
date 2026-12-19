@@ -1,4 +1,5 @@
 import type pg from 'pg';
+import { rateLimited } from './errors.js';
 
 /**
  * Rate limits and circuit breakers (spec section 7). Shared Postgres-backed
@@ -92,6 +93,26 @@ async function bump(
 export interface RateVerdict {
   allowed: boolean;
   retryAfterSec: number;
+}
+
+/**
+ * Pending-proposal outstanding caps (spec 7.1): 50 pending per key, 100 per
+ * firm. Enforced at the rate-limit step for the proposal class, before any
+ * target resolution; db/proposals.ts repeats the check as a backstop.
+ */
+export async function checkPendingProposalCaps(
+  client: pg.PoolClient,
+  keyId: string,
+  firmId: string,
+): Promise<void> {
+  const r = await client.query<{ key_pending: string; firm_pending: string }>(
+    `SELECT count(*) FILTER (WHERE key_id = $1) AS key_pending, count(*) AS firm_pending
+       FROM partner_proposals WHERE firm_id = $2 AND state = 'pending'`,
+    [keyId, firmId],
+  );
+  if (Number(r.rows[0]?.key_pending ?? 0) >= 50 || Number(r.rows[0]?.firm_pending ?? 0) >= 100) {
+    throw rateLimited(300);
+  }
 }
 
 /**

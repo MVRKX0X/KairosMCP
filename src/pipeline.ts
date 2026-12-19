@@ -4,9 +4,10 @@ import { McpError, rateLimited } from './lib/errors.js';
 import { getTool, type ToolResult } from './tools/registry.js';
 import { withFirmRead, withFirmWrite } from './db/pool.js';
 import { writeAudit } from './db/audit.js';
-import { checkRate, acquireInflight, releaseInflight, recordNotFound, tripBreaker } from './lib/ratelimit.js';
+import { checkRate, checkPendingProposalCaps, acquireInflight, releaseInflight, recordNotFound, tripBreaker } from './lib/ratelimit.js';
 import { isKilled } from './lib/killSwitch.js';
 import { scanForP0 } from './lib/sanitize.js';
+import { collectRefs } from './lib/refs.js';
 import { capResponse } from './tools/envelope.js';
 import { logger } from './lib/logger.js';
 import { writePool } from './db/pool.js';
@@ -157,20 +158,25 @@ export async function runToolCall(
       // first through the write role in the same firm context.
       await withFirmWrite(ctx.firmId, async (client) => {
         const verdict = await checkRate(client, cls, ctx.keyId, ctx.firmId);
-        if (!verdict.allowed) throw rateLimited();
+        if (!verdict.allowed) throw rateLimited(verdict.retryAfterSec);
       });
       result = await withFirmRead(ctx.firmId, async (client) => tool.handler(ctx, client, input));
     } else {
       result = await withFirmWrite(ctx.firmId, async (client) => {
         const verdict = await checkRate(client, cls, ctx.keyId, ctx.firmId);
-        if (!verdict.allowed) throw rateLimited();
+        if (!verdict.allowed) throw rateLimited(verdict.retryAfterSec);
+        if (cls === 'proposal') {
+          // Outstanding-pending caps (spec 7.1): 50 per key, 100 per firm,
+          // checked before any target resolution.
+          await checkPendingProposalCaps(client, ctx.keyId, ctx.firmId);
+        }
         return tool.handler(ctx, client, input);
       });
     }
 
-    // Step 8: post-condition check. Every ref returned must belong to this
-    // firm (enforced by partner_refs firm_id through the DAL) and no P0
-    // pattern may appear anywhere in the payload (spec 8.5).
+    // Step 8: post-condition check (spec 2.5 layer 4, 8.5). Independent of
+    // how rows were fetched: no P0 pattern may appear anywhere in the
+    // payload, and every ref in the payload must resolve to this firm.
     result = capResponse(result);
     if (scanForP0(result.data)) {
       logger.error({ tool: toolName, key: ctx.keyId }, 'P0 pattern detected in output');
@@ -178,6 +184,35 @@ export async function runToolCall(
         await tripBreaker(client, ctx.keyId, 'p0_in_output');
       });
       return finish('error', 500, { error: { code: 'internal', message: 'output blocked' } }, { errorCode: 'p0_detected' });
+    }
+
+    // Layer 4 (T8): every ref in the payload must belong to this firm.
+    // partner_refs is checked for the standard kinds, partner_proposals for
+    // prp_ refs (proposal rows live in their own table). Any ref that does
+    // not resolve here fails the call closed and trips the breaker.
+    const refsInPayload = collectRefs(result.data);
+    if (refsInPayload.length > 0) {
+      const foreign = await withFirmRead(ctx.firmId, async (client) => {
+        const r = await client.query<{ ref: string }>(
+          `SELECT ref FROM partner_refs WHERE firm_id = $1 AND ref = ANY($2::text[])
+             UNION
+           SELECT proposal_ref AS ref FROM partner_proposals
+             WHERE firm_id = $1 AND proposal_ref = ANY($2::text[])`,
+          [ctx.firmId, refsInPayload],
+        );
+        const have = new Set(r.rows.map((row) => row.ref));
+        return refsInPayload.filter((ref) => !have.has(ref));
+      });
+      if (foreign.length > 0) {
+        logger.error(
+          { tool: toolName, key: ctx.keyId, foreignRefs: foreign.length },
+          'post-condition firm mismatch detected in output',
+        );
+        await withFirmWrite(ctx.firmId, async (client) => {
+          await tripBreaker(client, ctx.keyId, 'postcondition_firm_mismatch');
+        });
+        return finish('error', 500, { error: { code: 'internal', message: 'output blocked' } }, { errorCode: 'postcondition_firm_mismatch' });
+      }
     }
 
     // Envelope meta (spec 3.1).
@@ -197,7 +232,10 @@ export async function runToolCall(
   } catch (err) {
     if (err instanceof McpError) {
       if (err.code === 'rate_limited') {
-        return finish('rate_limited', 429, { error: { code: err.code, message: err.message } }, { errorCode: err.code });
+        // Retry-After on every 429 (spec 7.3): body value drives the HTTP
+        // Retry-After header added by the transport layer.
+        const retryAfter = err.retryAfterSec ?? 60;
+        return finish('rate_limited', 429, { error: { code: err.code, message: err.message, retry_after: retryAfter } }, { errorCode: err.code });
       }
       if (err.code === 'not_found') {
         // Circuit breaker on ref-guessing storms (spec 7.3).

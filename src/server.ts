@@ -2,7 +2,7 @@ import express, { type Request, type Response } from 'express';
 import helmet from 'helmet';
 import { randomUUID } from 'node:crypto';
 import { logger } from './lib/logger.js';
-import { authenticateKey, recordAuthFailure, createKey, revokeKey, listKeys, rotateKey } from './db/keys.js';
+import { authenticateKey, recordAuthFailure, isIpBlocked, createKey, revokeKey, listKeys, rotateKey } from './db/keys.js';
 import { parseKey } from './lib/refs.js';
 import { dispatch } from './jsonrpc.js';
 import { withFirmWrite } from './db/pool.js';
@@ -50,6 +50,12 @@ export function createApp(): express.Express {
       res.status(401).json({ error: { code: 'unauthorized', message: 'unauthorized' } });
       return;
     }
+    // Spec 7.1: failed authentication — 10 per minute per IP, then a
+    // 15 minute block. Blocked IPs get the same indistinguishable 401.
+    if (ip && (await isIpBlocked(ip))) {
+      res.status(401).json({ error: { code: 'unauthorized', message: 'unauthorized' } });
+      return;
+    }
     const rawKey = auth.slice('Bearer '.length).trim();
     const parsed = parseKey(rawKey);
     let ctx;
@@ -63,7 +69,8 @@ export function createApp(): express.Express {
     }
 
     try {
-      const { status, payload } = await dispatch(ctx, req.body);
+      const { status, payload, headers } = await dispatch(ctx, req.body);
+      for (const [name, value] of Object.entries(headers)) res.setHeader(name, value);
       if (payload === null) {
         res.status(status).end();
         return;
@@ -253,15 +260,16 @@ export function createApp(): express.Express {
     res.json({ ok: true });
   });
 
-  // Expiry sweeper trigger (cron every 5 minutes, spec 5.4).
+  // Expiry sweeper manual trigger (the in-process job runs it every 5
+  // minutes; this endpoint is for ops and tests, spec 5.4).
   app.post('/internal/sweeper/run', requireInternal, async (req, res) => {
     const { firm_id } = req.body ?? {};
     if (typeof firm_id !== 'string') {
       res.status(400).json({ error: 'firm_id required' });
       return;
     }
-    const n = await expireSweep(firm_id);
-    res.json({ expired: n });
+    const rows = await expireSweep(firm_id);
+    res.json({ expired: rows.length });
   });
 
   // Kill switch control (spec 7.4).

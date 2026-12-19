@@ -82,3 +82,29 @@ describe('refs', () => {
     expect(() => stableStringify(deep)).not.toThrow();
   });
 });
+
+import { collectRefs, newRef } from '../src/lib/refs.js';
+
+describe('collectRefs (layer-4 post-condition, T8)', () => {
+  it('finds every ref shape, deduplicated, inside nested payloads', () => {
+    const refs = [newRef('trader'), newRef('account'), newRef('reward'), newRef('proposal'), newRef('tier')];
+    const payload = {
+      rows: [
+        { trader_ref: refs[0], nested: [{ account_ref: refs[1] }], note: `see ${refs[2]}` },
+        { proposal_ref: refs[3], tier_ref: refs[4], dup: refs[0] },
+      ],
+    };
+    const found = collectRefs(payload);
+    expect(new Set(found)).toEqual(new Set(refs));
+    expect(found.length).toBe(refs.length);
+  });
+
+  it('ignores ref-shaped strings with invalid base32 or wrong length', () => {
+    const payload = {
+      bad1: 'trd_ABCDEFGHIJKLMNOPQRST', // uppercase, not base32 lowercase
+      bad2: 'acc_tooshort',
+      bad3: 'zzz_' + 'a'.repeat(20), // unknown prefix
+    };
+    expect(collectRefs(payload)).toEqual([]);
+  });
+});

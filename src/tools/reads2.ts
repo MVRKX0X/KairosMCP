@@ -14,7 +14,7 @@ import type pg from 'pg';
  * performance, watchlist, breaches, alerts, rewards, notes/tasks/tags,
  * reports, connections, audit trail. */
 
-const READ_GROUPS = ['group:reads', 'group:all'];
+const READ_GROUPS = ['group:reads'];
 
 type Handler = (ctx: FirmContext, client: pg.PoolClient, input: never) => Promise<ToolResult>;
 function tool(def: Omit<Parameters<typeof registerTool>[0], 'handler' | 'inputSchema'> & { schema: z.ZodTypeAny; handler: Handler }) {

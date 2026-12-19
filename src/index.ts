@@ -1,6 +1,7 @@
 import { createApp } from './server.js';
 import { logger } from './lib/logger.js';
 import { closePools } from './db/pool.js';
+import { expireSweep, firmsWithExpiredProposals } from './db/proposals.js';
 
 const port = Number(process.env.PORT ?? 8080);
 
@@ -14,6 +15,26 @@ const app = createApp();
 const server = app.listen(port, () => {
   logger.info({ port }, 'kairos-partner-mcp listening');
 });
+
+// Expiry sweeper job (spec 5.4): every 5 minutes, set past-due pending
+// proposals to expired and write an audit row per proposal.
+const SWEEP_INTERVAL_MS = Number(process.env.SWEEP_INTERVAL_MS ?? 5 * 60 * 1000);
+const runSweep = async (): Promise<void> => {
+  try {
+    const firmIds = await firmsWithExpiredProposals();
+    for (const firmId of firmIds) {
+      const rows = await expireSweep(firmId);
+      if (rows.length > 0) logger.info({ firmId, expired: rows.length }, 'proposal expiry sweep');
+    }
+  } catch (err) {
+    logger.error({ err }, 'proposal expiry sweep failed');
+  }
+};
+const sweeper = setInterval(() => {
+  void runSweep();
+}, SWEEP_INTERVAL_MS);
+sweeper.unref();
+void runSweep();
 
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {
   process.on(sig, () => {

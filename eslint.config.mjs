@@ -28,4 +28,27 @@ export default tseslint.config(
       ],
     },
   },
+  {
+    // Spec 2.5 layer 2: tool code may only touch data through the DAL. Raw
+    // pool access and direct key/partner table access from tool modules fails
+    // the build in CI.
+    files: ['src/tools/**/*.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              // Type-only imports (pg.PoolClient in handler signatures) are
+              // fine; value imports are banned.
+              allowTypeImports: true,
+              group: ['**/db/pool', '**/db/pool.js', '**/db/keys', '**/db/keys.js', 'pg'],
+              message:
+                'Tool code must go through the DAL (client passed to the handler plus db/refs, db/executor helpers). Raw pool, key-store and pg imports are banned in tool modules (spec 2.5 layer 2).',
+            },
+          ],
+        },
+      ],
+    },
+  },
 );

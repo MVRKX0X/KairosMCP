@@ -21,6 +21,15 @@ suite('integration: database behaviour', () => {
   let firmB: string;
 
   beforeAll(async () => {
+    // Tool modules register into the registry by side effect (mirrors the
+    // imports server.ts performs).
+    process.env.MCP_KEY_PEPPER = process.env.MCP_KEY_PEPPER ?? 'integration-pepper-1234';
+    await import('../src/tools/reads.js');
+    await import('../src/tools/reads2.js');
+    await import('../src/tools/reads3.js');
+    await import('../src/tools/insights.js');
+    await import('../src/tools/actions.js');
+    await import('../src/tools/proposals.js');
     admin = new pg.Client({ connectionString: DB });
     await admin.connect();
     // Apply the migration only if the schema is absent. Rerunning it as a
@@ -252,9 +261,97 @@ suite('integration: database behaviour', () => {
                '{}', 'x', 'pending', now() - interval '1 hour')`,
       [firmB, created.keyId, expRef],
     );
-    const n = await expireSweep(firmB);
-    expect(n).toBe(1);
+    const rows = await expireSweep(firmB);
+    expect(rows.length).toBe(1);
     const row = await admin.query(`SELECT state FROM partner_proposals WHERE proposal_ref = $1`, [expRef]);
     expect(row.rows[0].state).toBe('expired');
+    // Spec 5.4: the sweep writes an audit row per expired proposal.
+    const audit = await admin.query(
+      `SELECT kind, outcome, error_code, proposal_ref FROM mcp_audit_log
+        WHERE firm_id = $1 AND proposal_ref = $2`,
+      [firmB, expRef],
+    );
+    expect(audit.rows.length).toBe(1);
+    expect(audit.rows[0].kind).toBe('proposal_event');
+    expect(audit.rows[0].error_code).toBe('expired');
+  });
+
+  it('enforces the pending-proposal outstanding caps (spec 7.1)', async () => {
+    process.env.DATABASE_URL = DB!;
+    const { createKey, authenticateKey } = await import('../src/db/keys.js');
+    const { dispatch } = await import('../src/jsonrpc.js');
+    const created = await createKey({
+      firmId: firmB, name: 'it-cap', scopes: ['group:proposals'], createdBy: 1,
+    });
+    // Firm-level switch: proposals are a firm setting (spec 3.5/5).
+    await admin.query(`UPDATE firms SET allow_proposals = TRUE WHERE id = $1`, [firmB]);
+    // Seed the per-key pending cap with 50 direct rows (distinct targets so
+    // the natural-key guard does not trigger).
+    for (let i = 0; i < 50; i++) {
+      await admin.query(
+        `INSERT INTO partner_proposals
+           (firm_id, key_id, kind, target_kind, target_ref, target_internal_id, proposal_ref, params,
+            precondition_snapshot, precondition_fingerprint, state, expires_at)
+         VALUES ($1, $2, 'account_suspend', 'account', 'acc_x', $3, $4, '{}',
+                 '{}', 'x', 'pending', now() + interval '1 hour')`,
+        [firmB, created.keyId, 10_000 + i, `prp_cap${String(i).padStart(3, '0')}${randomUUID().slice(0, 12)}`],
+      );
+    }
+    const ctx = await authenticateKey(created.key, null, null, randomUUID());
+    const out = await dispatch(ctx, {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'propose_account_suspend', arguments: { account_ref: 'acc_aaaaaaaaaaaaaaaaaaaa', reason: 'cap test', idempotency_key: 'cap-test-1' } },
+    });
+    // The cap fires before the target lookup, so we get rate_limited even
+    // for a nonexistent ref: HTTP 429 with Retry-After header (spec 7.3).
+    expect(out.status).toBe(429);
+    expect(out.headers['Retry-After']).toBeDefined();
+  });
+
+  it('rate-limited tool calls surface HTTP 429 with Retry-After header (spec 7.3)', async () => {
+    process.env.DATABASE_URL = DB!;
+    const { createKey, authenticateKey } = await import('../src/db/keys.js');
+    const { dispatch } = await import('../src/jsonrpc.js');
+    const created = await createKey({
+      firmId: firmB, name: 'it-rl', scopes: ['group:reads'], createdBy: 1,
+    });
+    // Exhaust the per-key read bucket for this minute.
+    const ws = Math.floor(Date.now() / 1000 / 60) * 60;
+    await admin.query(
+      `INSERT INTO mcp_rate_counters (bucket, count, window_end)
+        VALUES ($1, 500, to_timestamp($2)) ON CONFLICT (bucket) DO UPDATE SET count = 500`,
+      [`r:read:k:${created.keyId}:${ws}`, (ws + 60).toString()],
+    );
+    const ctx = await authenticateKey(created.key, null, null, randomUUID());
+    const out = await dispatch(ctx, {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'get_firm_profile', arguments: {} },
+    });
+    expect(out.status).toBe(429);
+    expect(Number(out.headers['Retry-After'])).toBeGreaterThan(0);
+  });
+
+  it('blocks an IP after 10 failed authentications in a minute (spec 7.1)', async () => {
+    process.env.DATABASE_URL = DB!;
+    const { recordAuthFailure, isIpBlocked } = await import('../src/db/keys.js');
+    const ip = `10.9.${Math.floor(Math.random() * 200) + 1}.1`;
+    expect(await isIpBlocked(ip)).toBe(false);
+    for (let i = 0; i < 10; i++) {
+      await recordAuthFailure(null, ip);
+    }
+    expect(await isIpBlocked(ip)).toBe(true);
+  });
+
+  it('scopes groups are exactly the five spec groups (spec 4.5)', async () => {
+    const { allTools } = await import('../src/tools/registry.js');
+    const groups = new Set<string>();
+    for (const t of allTools()) for (const g of t.scopeGroups) groups.add(g);
+    expect([...groups].sort()).toEqual([
+      'group:actions', 'group:approval_status', 'group:insights', 'group:proposals', 'group:reads',
+    ]);
   });
 });

@@ -66,25 +66,43 @@ function describeZod(v: z.ZodTypeAny): Record<string, unknown> {
   return {};
 }
 
+export interface DispatchResult {
+  status: number;
+  payload: unknown;
+  headers: Record<string, string>;
+}
+
 export async function dispatch(
   ctx: FirmContext,
   body: unknown,
-): Promise<{ status: number; payload: unknown }> {
+): Promise<DispatchResult> {
   // Batch support: MCP allows arrays.
   if (Array.isArray(body)) {
     const replies = [];
+    const headers: Record<string, string> = {};
+    let status: number | null = null;
     for (const item of body) {
-      const r = await dispatchOne(ctx, item as JsonRpcRequest);
+      const hints: HttpHints = { headers: {} };
+      const r = await dispatchOne(ctx, item as JsonRpcRequest, hints);
+      if (hints.status !== undefined) status = hints.status;
+      Object.assign(headers, hints.headers);
       if (r !== null) replies.push(r);
     }
-    return { status: replies.length > 0 ? 200 : 202, payload: replies };
+    return { status: status ?? (replies.length > 0 ? 200 : 202), payload: replies, headers };
   }
-  const single = await dispatchOne(ctx, body as JsonRpcRequest);
-  if (single === null) return { status: 202, payload: null };
-  return { status: 200, payload: single };
+  const hints: HttpHints = { headers: {} };
+  const single = await dispatchOne(ctx, body as JsonRpcRequest, hints);
+  if (single === null) return { status: 202, payload: null, headers: hints.headers };
+  return { status: hints.status ?? 200, payload: single, headers: hints.headers };
 }
 
-async function dispatchOne(ctx: FirmContext, req: JsonRpcRequest): Promise<unknown | null> {
+/** Out-of-band HTTP signals from a JSON-RPC call (e.g. a 429 with Retry-After). */
+interface HttpHints {
+  status?: number;
+  headers: Record<string, string>;
+}
+
+async function dispatchOne(ctx: FirmContext, req: JsonRpcRequest, hints: HttpHints): Promise<unknown | null> {
   if (!req || typeof req !== 'object' || typeof req.method !== 'string') {
     return rpcError(req?.id ?? null, INVALID_REQUEST, 'invalid request');
   }
@@ -121,8 +139,14 @@ async function dispatchOne(ctx: FirmContext, req: JsonRpcRequest): Promise<unkno
       if (!name) return rpcError(id, INVALID_PARAMS, 'name required');
       const outcome = await runToolCall(ctx, name, args);
       if (!outcome.ok) {
-        const err = (outcome.body as { error?: { code?: string; message?: string } }).error;
+        const err = (outcome.body as { error?: { code?: string; message?: string; retry_after?: unknown } }).error;
         const text = `Error (${err?.code ?? 'error'}): ${err?.message ?? 'failed'}`;
+        if (outcome.status === 429) {
+          // Spec 7.3: Retry-After on every 429, as a real HTTP header, with
+          // the JSON-RPC body kept MCP-shaped (isError) for clients.
+          hints.status = 429;
+          hints.headers['Retry-After'] = String(typeof err?.retry_after === 'number' ? err.retry_after : 60);
+        }
         return rpcResult(id, {
           content: [{ type: 'text', text }],
           isError: true,
