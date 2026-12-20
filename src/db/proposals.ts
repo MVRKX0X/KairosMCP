@@ -41,6 +41,9 @@ export interface ProposalRow {
   executed_at: Date | null;
   execution_result: Record<string, unknown> | null;
   failure_reason: string | null;
+  four_eyes_approver: number | null;
+  approved_digest: string | null;
+  claimed_at: Date | null;
 }
 
 /**
@@ -53,6 +56,7 @@ export async function computePrecondition(
   firmId: string,
   targetKind: string,
   internalId: number,
+  params: Record<string, unknown> = {},
 ): Promise<{ snapshot: Record<string, unknown>; fingerprint: string }> {
   let snapshot: Record<string, unknown>;
   if (targetKind === 'account') {
@@ -78,22 +82,38 @@ export async function computePrecondition(
     };
   } else if (targetKind === 'reward') {
     const r = await client.query(
-      `SELECT id, status, amount_minor AS amount_minor
-         FROM prop_reward_requests WHERE id = $1 AND firm_id = $2`,
+      `SELECT r.status,r.amount_minor,r.destination_hash,r.currency,a.status AS standing,a.locked
+         FROM prop_reward_requests r JOIN accounts a ON (a.firm_id,a.id)=(r.firm_id,r.account_id)
+         WHERE r.id = $1 AND r.firm_id = $2 AND r.user_id=a.user_id`,
       [internalId, firmId],
     );
     if (r.rowCount === 0) throw notFound();
     const row = r.rows[0] as Record<string, unknown>;
-    snapshot = { status: row.status ?? null, amount_minor: row.amount_minor ?? null };
+    snapshot = { ...row };
   } else if (targetKind === 'tier') {
     const r = await client.query(
-      `SELECT * FROM prop_tiers WHERE id = $1 AND firm_id = $2`,
+      `SELECT soft_daily_drawdown_minor AS soft_daily_drawdown_limit_minor,hard_loss_limit_minor,
+       min_seconds_between_trades,hedging_allowed,news_lockout_minutes,purchase_price_minor,reset_price_minor FROM prop_tiers WHERE id = $1 AND firm_id = $2`,
       [internalId, firmId],
     );
     if (r.rowCount === 0) throw notFound();
-    snapshot = { row: r.rows[0] as Record<string, unknown> };
+    const field = String(params.field);
+    if (
+      !Object.hasOwn(r.rows[0], field) ||
+      (field === 'hedging_allowed'
+        ? typeof params.new_value !== 'boolean'
+        : !Number.isSafeInteger(params.new_value) || Number(params.new_value) < 0)
+    )
+      throw new McpError('invalid_input', 'invalid rule change', 400);
+    snapshot = { field, value: r.rows[0][field] };
   } else if (targetKind === 'trader') {
-    snapshot = { internal_id: internalId };
+    const members = Array.isArray(params.member_internal_ids) ? params.member_internal_ids : [internalId];
+    const r = await client.query('SELECT id FROM profiles WHERE firm_id=$1 AND id=ANY($2)', [
+      firmId,
+      members,
+    ]);
+    if (r.rowCount !== members.length || !members.map(Number).includes(Number(internalId))) throw notFound();
+    snapshot = { exists: true, members: members.length };
   } else if (targetKind === 'flag') {
     const r = await client.query(
       `SELECT id, status FROM group_trading_flags WHERE id = $1 AND firm_id = $2`,
@@ -102,7 +122,7 @@ export async function computePrecondition(
     if (r.rowCount === 0) throw notFound();
     snapshot = { status: (r.rows[0] as Record<string, unknown>).status ?? null };
   } else {
-    snapshot = { internal_id: internalId };
+    throw notFound();
   }
   return { snapshot, fingerprint: fingerprint(snapshot) };
 }
@@ -130,6 +150,7 @@ export async function createProposal(
   client: pg.PoolClient,
   input: CreateProposalInput,
 ): Promise<{ row: ProposalRow; reused: boolean }> {
+  await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,42))', [input.firmId]);
   // Idempotency replay: same key + same idempotency key in 24h returns first.
   if (input.idempotencyKey) {
     const prev = await client.query<ProposalRow>(
@@ -142,6 +163,16 @@ export async function createProposal(
     if (prev.rows[0]) return { row: prev.rows[0], reused: true };
   }
 
+  const existing = await client.query<ProposalRow>(
+    "SELECT * FROM partner_proposals WHERE firm_id=$1 AND kind=$2 AND target_kind=$3 AND target_internal_id=$4 AND state='pending'",
+    [input.firmId, input.kind, input.targetKind, input.targetInternalId],
+  );
+  if (existing.rows[0]) {
+    const row = existing.rows[0];
+    if (fingerprint(row.params) !== fingerprint(input.params))
+      throw conflict('different change already pending');
+    return { row, reused: true };
+  }
   // Outstanding-pending caps (spec 7.1): 50 pending per key, 100 per firm.
   const caps = await client.query<{ key_pending: string; firm_pending: string }>(
     `SELECT count(*) FILTER (WHERE key_id = $1) AS key_pending, count(*) AS firm_pending
@@ -159,52 +190,43 @@ export async function createProposal(
     input.firmId,
     input.targetKind,
     input.targetInternalId,
+    input.params,
   );
 
   const bounds = EXPIRY_HOURS[input.kind] ?? { def: 24, max: 72 };
   const hours = Math.min(Math.max(input.expiresInHours ?? bounds.def, 1), bounds.max);
   const proposalRef = newRef('proposal');
 
-  try {
-    const r = await client.query<ProposalRow>(
-      `INSERT INTO partner_proposals
+  const r = await client.query<ProposalRow>(
+    `INSERT INTO partner_proposals
          (proposal_ref, firm_id, key_id, kind, state, target_kind, target_ref,
           target_internal_id, params, rationale, evidence_refs,
           precondition_snapshot, precondition_fingerprint, idempotency_key, expires_at)
        VALUES ($1,$2,$3,$4,'pending',$5,$6,$7,$8,$9,$10,$11,$12,$13, now() + ($14 || ' hours')::interval)
        RETURNING *`,
-      [
-        proposalRef,
-        input.firmId,
-        input.keyId,
-        input.kind,
-        input.targetKind,
-        input.targetRef,
-        input.targetInternalId,
-        JSON.stringify(input.params),
-        input.rationale ?? null,
-        JSON.stringify(input.evidenceRefs ?? []),
-        JSON.stringify(snapshot),
-        fp,
-        input.idempotencyKey ?? null,
-        String(hours),
-      ],
-    );
-    return { row: r.rows[0]!, reused: false };
-  } catch (err) {
-    // Natural-key guard hit: another pending proposal exists for the same
-    // (firm, kind, target). Return that one (spec 5.9).
-    if ((err as { code?: string }).code === '23505') {
-      const existing = await client.query<ProposalRow>(
-        `SELECT * FROM partner_proposals
-          WHERE firm_id = $1 AND kind = $2 AND target_kind = $3 AND target_internal_id = $4
-            AND state = 'pending'`,
-        [input.firmId, input.kind, input.targetKind, input.targetInternalId],
-      );
-      if (existing.rows[0]) return { row: existing.rows[0], reused: true };
-    }
-    throw err;
-  }
+    [
+      proposalRef,
+      input.firmId,
+      input.keyId,
+      input.kind,
+      input.targetKind,
+      input.targetRef,
+      input.targetInternalId,
+      JSON.stringify(input.params),
+      input.rationale ?? null,
+      JSON.stringify(input.evidenceRefs ?? []),
+      JSON.stringify(snapshot),
+      fp,
+      input.idempotencyKey ?? null,
+      String(hours),
+    ],
+  );
+  await client.query("INSERT INTO mcp_outbox(firm_id,event,ref,kind) VALUES($1,'pending',$2,$3)", [
+    input.firmId,
+    proposalRef,
+    input.kind,
+  ]);
+  return { row: r.rows[0]!, reused: false };
 }
 
 /** List proposals for the firm (spec 3.6). */
@@ -265,56 +287,6 @@ export async function withdrawProposal(
 }
 
 /**
- * Dashboard approval (internal service API). Runs the spec 5.8 checks:
- * pending and unexpired, three-way firm check, approver capability, key not
- * revoked, precondition fingerprint match, rule engine allowance, kill
- * switch. Capability/impersonation checks belong to the main app session and
- * are asserted there before it calls this; here we enforce the rest.
- */
-export async function decideProposal(
-  client: pg.PoolClient,
-  firmId: string,
-  ref: string,
-  approverUserId: number,
-  approve: boolean,
-  decisionNote: string | null,
-): Promise<{ row: ProposalRow; staleReason?: Record<string, unknown> }> {
-  const row = await getProposalByRef(client, firmId, ref);
-  if (row.state !== 'pending') throw conflict(`proposal is ${row.state}`);
-  if (row.expires_at.getTime() < Date.now()) {
-    await client.query(
-      `UPDATE partner_proposals SET state = 'expired', version = version + 1
-        WHERE id = $1 AND state = 'pending'`,
-      [row.id],
-    );
-    throw new McpError('expired', 'proposal expired', 410);
-  }
-  // Three-way firm check is inherent: row was fetched with firm_id = $1.
-  // Precondition fingerprint (5.8 step 5).
-  const current = await computePrecondition(client, firmId, row.target_kind, row.target_internal_id);
-  if (row.precondition_fingerprint && current.fingerprint !== row.precondition_fingerprint) {
-    await client.query(
-      `UPDATE partner_proposals SET state = 'stale', version = version + 1 WHERE id = $1`,
-      [row.id],
-    );
-    return {
-      row: { ...row, state: 'stale' },
-      staleReason: { expected: row.precondition_snapshot, actual: current.snapshot },
-    };
-  }
-  const decided = await client.query<ProposalRow>(
-    `UPDATE partner_proposals
-        SET state = $2, decided_by = $3, decided_at = now(), decision_note = $4,
-            version = version + 1
-      WHERE id = $1 AND state = 'pending' AND version = $5
-      RETURNING *`,
-    [row.id, approve ? 'approved' : 'rejected', approverUserId, decisionNote, row.version],
-  );
-  if (!decided.rows[0]) throw conflict('already decided');
-  return { row: decided.rows[0] };
-}
-
-/**
  * Expiry sweep (spec 5.4): set every past-due pending proposal to expired
  * and write one audit row per expired proposal. Scheduled in-process every
  * 5 minutes from index.ts; the internal endpoint triggers it manually.
@@ -341,6 +313,13 @@ export async function expireSweep(firmId: string): Promise<ExpiredProposal[]> {
         },
       );
     }
+    await client.query(
+      `INSERT INTO mcp_outbox(firm_id,event,ref,kind)
+      SELECT firm_id,stage,proposal_ref,kind FROM partner_proposals CROSS JOIN (VALUES ('half',0.5),('escalate',0.8)) t(stage,fraction)
+      WHERE firm_id=$1 AND state='pending' AND now() >= created_at + (expires_at-created_at)*fraction::float8
+      ON CONFLICT DO NOTHING`,
+      [firmId],
+    );
     return r.rows;
   });
 }
@@ -354,9 +333,6 @@ export interface ExpiredProposal {
 
 /** Find every firm that has at least one past-due pending proposal. */
 export async function firmsWithExpiredProposals(): Promise<string[]> {
-  const r = await adminPool.query<{ firm_id: string }>(
-    `SELECT DISTINCT firm_id FROM partner_proposals
-      WHERE state = 'pending' AND expires_at < now()`,
-  );
+  const r = await adminPool.query<{ firm_id: string }>('SELECT id AS firm_id FROM firms');
   return r.rows.map((row) => row.firm_id);
 }

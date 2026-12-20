@@ -9,22 +9,27 @@ const URL_RE = /https?:\/\/[^\s]+/gi;
 const LONG_DIGITS_RE = /\b\d{8,}\b/g;
 // Control and markup characters (spec 8.6).
 // eslint-disable-next-line no-control-regex -- intentional: spec 8.6 requires stripping control chars
-const CONTROL_RE = /[\x00-\x1f\x7f\x9f<>]/g;
+const CONTROL_RE = /[\x00-\x1f\x7f\x9f<>\u202a-\u202e\u2066-\u2069\u200b-\u200f\ufeff]/g;
 
 /** Mask emails, phones, long digit strings and URLs; strip control/markup. */
 export function sanitizeText(input: string, maxChars = 500): string {
-  let out = input.replace(CONTROL_RE, '');
+  let out = input.replace(CONTROL_RE, '').replace(/kpk_(?:live|test)_\S+/gi, '[key]');
   out = out.replace(EMAIL_RE, '[email]');
   out = out.replace(URL_RE, '[url]');
   out = out.replace(PHONE_RE, '[phone]');
   out = out.replace(LONG_DIGITS_RE, '[number]');
-  if (out.length > maxChars) out = `${out.slice(0, maxChars)}…`;
+  if (out.length > maxChars) out = `${out.slice(0, Math.max(0, maxChars - 1))}…`;
   return out;
 }
 
 /** P0 scanner for post-condition checks (spec 8.5). */
 export function containsP0(text: string): boolean {
+  if (/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)?$/.test(text) && Number.isFinite(Date.parse(text)))
+    return false;
+  if (/^sha256:[a-f0-9]{64}$/.test(text)) return false;
+  EMAIL_RE.lastIndex = URL_RE.lastIndex = LONG_DIGITS_RE.lastIndex = PHONE_RE.lastIndex = 0;
   return (
+    /kpk_(?:live|test)_/i.test(text) ||
     EMAIL_RE.test(text) ||
     URL_RE.test(text) ||
     LONG_DIGITS_RE.test(text) ||

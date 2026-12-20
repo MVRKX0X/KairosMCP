@@ -41,8 +41,15 @@ export async function withFirm<T>(
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    if (pool === readPool) {
+      await client.query("SET LOCAL ROLE kairos_mcp_read; SET LOCAL statement_timeout='3s'");
+    } else {
+      await client.query("SET LOCAL ROLE kairos_mcp_write; SET LOCAL statement_timeout='10s'");
+    }
+    await client.query('SET LOCAL search_path = pg_catalog, mcp_source, public');
     await client.query('SELECT set_config($1, $2, true)', ['app.firm_id', firmId]);
     const result = await fn(client);
+    if ((await client.query('SELECT 1')).rowCount !== 1) throw Error('transaction aborted');
     await client.query('COMMIT');
     return result;
   } catch (err) {
@@ -54,10 +61,7 @@ export async function withFirm<T>(
 }
 
 /** Read-only variant: still uses a transaction for SET LOCAL isolation. */
-export async function withFirmRead<T>(
-  firmId: string,
-  fn: (client: pg.PoolClient) => Promise<T>,
-): Promise<T> {
+export async function withFirmRead<T>(firmId: string, fn: (client: pg.PoolClient) => Promise<T>): Promise<T> {
   return withFirm(readPool, firmId, fn);
 }
 
