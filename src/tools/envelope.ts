@@ -26,16 +26,17 @@ function encode(offset: number): string {
 }
 
 export function singleResult(data: unknown, summary: string, extra?: Partial<ToolResult>): ToolResult {
-  return { data, summary, ...extra };
+  const lists = data && typeof data === 'object' ? Object.values(data).filter(Array.isArray) : [];
+  return { data, summary, ...(lists.length === 1 ? { rowCount: lists[0]!.length } : {}), ...extra };
 }
 
 /**
  * Response size cap: 256 KB (spec 7.2). Truncates list payload with
  * truncated: true and a cursor.
  */
-export function capResponse(result: ToolResult): ToolResult {
+export function capResponse(result: ToolResult, offset = 0, max = 250 * 1024): ToolResult {
   const json = JSON.stringify(result.data);
-  if (Buffer.byteLength(json) <= 256 * 1024) return result;
+  if (Buffer.byteLength(json) <= max) return result;
   if (result.data && typeof result.data === 'object' && !Array.isArray(result.data)) {
     const obj = result.data as Record<string, unknown>;
     if (Array.isArray(obj.items)) {
@@ -45,15 +46,16 @@ export function capResponse(result: ToolResult): ToolResult {
       while (low < high) {
         const mid = Math.ceil((low + high) / 2);
         const trial = JSON.stringify({ ...obj, items: items.slice(0, mid), truncated: true });
-        if (Buffer.byteLength(trial) <= 256 * 1024) low = mid;
+        if (Buffer.byteLength(trial) <= max) low = mid;
         else high = mid - 1;
       }
+      if (!low) throw Error('response exceeds size limit');
       return {
         ...result,
-        data: { ...obj, items: items.slice(0, low), truncated: true },
+        data: { ...obj, items: items.slice(0, low), next_cursor: encode(offset + low), truncated: true },
         rowCount: low,
       };
     }
   }
-  return result;
+  throw Error('response exceeds size limit');
 }

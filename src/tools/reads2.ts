@@ -1,8 +1,13 @@
 import { z } from 'zod';
 import type { ToolResult } from './registry.js';
 import {
-  registerTool, windowSchema, paginationSchema, refString,
-  windowToDays, decodeCursor, encodeCursor,
+  registerTool,
+  windowSchema,
+  paginationSchema,
+  refString,
+  windowToDays,
+  decodeCursor,
+  encodeCursor,
 } from './registry.js';
 import { singleResult } from './envelope.js';
 import { refsFor, resolveRef } from '../db/refs.js';
@@ -17,11 +22,19 @@ import type pg from 'pg';
 const READ_GROUPS = ['group:reads'];
 
 type Handler = (ctx: FirmContext, client: pg.PoolClient, input: never) => Promise<ToolResult>;
-function tool(def: Omit<Parameters<typeof registerTool>[0], 'handler' | 'inputSchema'> & { schema: z.ZodTypeAny; handler: Handler }) {
+function tool(
+  def: Omit<Parameters<typeof registerTool>[0], 'handler' | 'inputSchema'> & {
+    schema: z.ZodTypeAny;
+    handler: Handler;
+  },
+) {
   registerTool({
-    name: def.name, tier: def.tier, description: def.description,
-    scopeGroups: def.scopeGroups, rateClass: def.rateClass,
-    inputSchema: (def.schema instanceof z.ZodObject ? def.schema.strict() : def.schema),
+    name: def.name,
+    tier: def.tier,
+    description: def.description,
+    scopeGroups: def.scopeGroups,
+    rateClass: def.rateClass,
+    inputSchema: def.schema instanceof z.ZodObject ? def.schema.strict() : def.schema,
     ...(def.refInputs ? { refInputs: def.refInputs } : {}),
     handler: def.handler as never,
   });
@@ -33,9 +46,10 @@ function tool(def: Omit<Parameters<typeof registerTool>[0], 'handler' | 'inputSc
 tool({
   name: 'get_kpi_summary',
   tier: 'R',
-  description: "The firm's headline numbers: accounts, evaluation counts, breach rate, active traders, trades, simulated trader P&L.",
+  description:
+    "The firm's headline numbers: accounts, evaluation counts, breach rate, active traders, trades, simulated trader P&L.",
   scopeGroups: READ_GROUPS,
-  rateClass: 'heavy',
+  rateClass: 'read',
   schema: z.object({ window: windowSchema }),
   handler: async (ctx, client, input: { window: '7d' | '30d' | '90d' }) => {
     const days = windowToDays(input.window);
@@ -56,6 +70,12 @@ tool({
          FROM accounts WHERE firm_id = $1`,
       [ctx.firmId],
     );
+    const trades = (
+      await client.query(
+        `SELECT count(*)::int AS n FROM trades WHERE firm_id=$1 AND opened_at>=now()-$2::int*interval '1 day'`,
+        [ctx.firmId, days],
+      )
+    ).rows[0];
     const x = r.rows[0] as Record<string, string>;
     const accounts = Number(x.accounts);
     const breached = Number(x.breached);
@@ -63,6 +83,7 @@ tool({
       {
         window: input.window,
         accounts,
+        trades_in_window: trades.n,
         in_evaluation: Number(x.in_evaluation),
         post_evaluation: Number(x.post_evaluation),
         breached,
@@ -71,7 +92,9 @@ tool({
         active_traders: Number(x.active_traders),
         simulated_trader_pnl_minor: Number(pnl.rows[0]?.simulated_pnl ?? 0),
         positive_pnl_share:
-          accounts > 0 ? Math.round((Number(pnl.rows[0]?.positive_accounts ?? 0) / accounts) * 1000) / 1000 : null,
+          accounts > 0
+            ? Math.round((Number(pnl.rows[0]?.positive_accounts ?? 0) / accounts) * 1000) / 1000
+            : null,
       },
       `KPIs for ${input.window}`,
       { fieldClasses: ['P3'] },
@@ -82,7 +105,8 @@ tool({
 tool({
   name: 'get_pass_rates',
   tier: 'R',
-  description: 'Evaluation pass rate: started, passed, failed, expired, in progress, median days to pass. Group by tier or week.',
+  description:
+    'Evaluation pass rate: started, passed, failed, expired, in progress, median days to pass. Group by tier or week.',
   scopeGroups: READ_GROUPS,
   rateClass: 'heavy',
   schema: z.object({
@@ -91,11 +115,16 @@ tool({
   }),
   handler: async (ctx, client, input: { window: '7d' | '30d' | '90d'; group_by: string }) => {
     const days = windowToDays(input.window);
-    const groupCol = input.group_by === 'tier' ? 't.label' : input.group_by === 'week' ? `date_trunc('week', a.created_at)` : 'NULL';
+    const groupCol =
+      input.group_by === 'tier'
+        ? 't.label'
+        : input.group_by === 'week'
+          ? `date_trunc('week', a.created_at)`
+          : 'NULL';
     const r = await client.query(
       // eslint-disable-next-line no-restricted-syntax -- vetted: only $n placeholders from the param counter are interpolated; all values bound via params[]
       `SELECT ${groupCol} AS grp,
-              COUNT(*) AS started,
+              COUNT(DISTINCT a.user_id) AS people,COUNT(*) AS started,percentile_cont(0.5) WITHIN GROUP(ORDER BY extract(epoch FROM a.passed_at-a.created_at)/86400) AS median,
               COUNT(*) FILTER (WHERE a.evaluation_phase = 'post-evaluation' AND a.status <> 'breached') AS passed,
               COUNT(*) FILTER (WHERE a.status = 'breached') AS failed,
               COUNT(*) FILTER (WHERE a.evaluation_phase = 'evaluation' AND a.evaluation_expires_at < now()) AS expired,
@@ -106,6 +135,7 @@ tool({
       [ctx.firmId, String(days)],
     );
     const rows = r.rows.map((x: Record<string, unknown>) => {
+      if (input.group_by !== 'none' && Number(x.people) < 5) return { group: 'under 5', started: 'under 5' };
       const started = Number(x.started);
       const passed = Number(x.passed);
       return {
@@ -116,78 +146,110 @@ tool({
         expired: Number(x.expired),
         in_progress: Number(x.in_progress),
         pass_rate: started > 0 ? Math.round((passed / started) * 1000) / 1000 : null,
-        median_days_to_pass: null, // needs phase-change timestamps (spec 3.2 note)
+        median_days_to_pass: x.median == null ? null : Number(x.median),
       };
     });
-    return singleResult({ window: input.window, rows }, `Pass rates for ${input.window}`, { fieldClasses: ['P3'] });
+    return singleResult({ window: input.window, rows }, `Pass rates for ${input.window}`, {
+      fieldClasses: ['P3'],
+    });
   },
 });
 
 tool({
   name: 'get_conversion_funnel',
   tier: 'R',
-  description: 'Purchase-to-reward funnel with step conversion: bought, started trading, reached target, passed, post-evaluation, first reward, reset purchased.',
+  description:
+    'Purchase-to-reward funnel with step conversion: bought, started trading, reached target, passed, post-evaluation, first reward, reset purchased.',
   scopeGroups: READ_GROUPS,
   rateClass: 'heavy',
   schema: z.object({ window: windowSchema, group_by: z.enum(['none', 'tier']).default('none') }),
   handler: async (ctx, client, input: { window: '7d' | '30d' | '90d'; group_by: string }) => {
     const days = windowToDays(input.window);
     const r = await client.query(
-      `SELECT
-         COUNT(*) FILTER (WHERE o.order_type = 'evaluation') AS evaluations_bought,
-         (SELECT COUNT(*) FROM accounts a WHERE a.firm_id = $1 AND a.created_at > now() - ($2 || ' days')::interval) AS started_trading,
-         (SELECT COUNT(*) FROM accounts a WHERE a.firm_id = $1 AND a.evaluation_phase = 'post-evaluation') AS reached_post_eval,
-         (SELECT COUNT(DISTINCT user_id) FROM prop_reward_requests q WHERE q.firm_id = $1) AS first_reward_request,
-         COUNT(*) FILTER (WHERE o.order_type = 'reset') AS resets_purchased
-       FROM prop_account_orders o
-       WHERE o.firm_id = $1 AND o.created_at > now() - ($2 || ' days')::interval`,
-      [ctx.firmId, String(days)],
+      `WITH cohort AS (
+       SELECT CASE WHEN $3='tier' THEN t.label END AS label,a.id,a.user_id,a.last_trade_at,a.target_reached_at,a.passed_at,a.evaluation_phase,
+        EXISTS(SELECT FROM prop_reward_requests q WHERE q.firm_id=a.firm_id AND q.account_id=a.id) AS reward,
+        (SELECT count(*) FROM prop_account_orders o WHERE o.firm_id=a.firm_id AND o.account_id=a.id AND o.order_type='reset' AND o.status='paid') AS resets
+       FROM accounts a LEFT JOIN prop_tiers t ON (t.firm_id,t.id)=(a.firm_id,a.tier_id)
+       WHERE a.firm_id=$1 AND a.created_at>now()-$2::int*interval '1 day' AND EXISTS
+         (SELECT FROM prop_account_orders o WHERE o.firm_id=a.firm_id AND o.account_id=a.id AND o.order_type='evaluation' AND o.status='paid'))
+       SELECT label,count(distinct user_id) AS people,count(*) AS bought,count(last_trade_at) AS started,count(target_reached_at) AS reached,count(passed_at) AS passed,
+       count(*) FILTER(WHERE evaluation_phase='post-evaluation') AS post,count(*) FILTER(WHERE reward) AS rewards,sum(resets) AS resets
+       FROM cohort GROUP BY label ORDER BY label`,
+      [ctx.firmId, days, input.group_by],
     );
-    const x = r.rows[0] as Record<string, string>;
-    const bought = Number(x.evaluations_bought);
-    const started = Number(x.started_trading);
-    const postEval = Number(x.reached_post_eval);
-    const stages = [
-      { stage: 'evaluations_bought', count: bought },
-      { stage: 'started_trading', count: started, conversion: bought > 0 ? round3(started / bought) : null },
-      { stage: 'reached_post_evaluation', count: postEval, conversion: started > 0 ? round3(postEval / started) : null },
-      { stage: 'first_reward_request', count: Number(x.first_reward_request), conversion: postEval > 0 ? round3(Number(x.first_reward_request) / postEval) : null },
-      { stage: 'reset_purchased', count: Number(x.resets_purchased) },
+    const names = [
+      'evaluations_bought',
+      'started_trading',
+      'reached_target',
+      'passed',
+      'reached_post_evaluation',
+      'first_reward_request',
+      'reset_purchased',
     ];
-    return singleResult({ window: input.window, stages }, `Funnel for ${input.window}`, { fieldClasses: ['P3'] });
+    const groups = (r.rows.length || input.group_by === 'tier' ? r.rows : [{}]).map((x) => {
+      if (input.group_by === 'tier' && Number(x.people) < 5) return { label: 'under 5', stages: [] };
+      const counts = [x.bought, x.started, x.reached, x.passed, x.post, x.rewards, x.resets].map((v) =>
+        Number(v ?? 0),
+      );
+      return {
+        label: x.label,
+        stages: counts.map((count, i) => ({
+          stage: names[i],
+          count,
+          conversion: counts[i - 1] ? round3(count / counts[i - 1]!) : null,
+        })),
+      };
+    });
+    return singleResult(
+      { window: input.window, ...(input.group_by === 'tier' ? { groups } : { stages: groups[0]?.stages }) },
+      'Conversion funnel',
+      { fieldClasses: ['P3'] },
+    );
   },
 });
 
-function round3(n: number): number { return Math.round(n * 1000) / 1000; }
+function round3(n: number): number {
+  return Math.round(n * 1000) / 1000;
+}
 
 tool({
   name: 'get_revenue_summary',
   tier: 'R',
-  description: 'Fee revenue by type: evaluation, reset, activation fees, refunds if tracked, totals, order counts.',
+  description:
+    'Fee revenue by type: evaluation, reset, activation fees, refunds if tracked, totals, order counts.',
   scopeGroups: READ_GROUPS,
   rateClass: 'heavy',
   schema: z.object({ window: windowSchema, group_by: z.enum(['type', 'tier', 'week']).default('type') }),
   handler: async (ctx, client, input: { window: '7d' | '30d' | '90d'; group_by: string }) => {
     const days = windowToDays(input.window);
     const r = await client.query(
-      `SELECT o.order_type AS type,
+      `SELECT o.order_type AS type,o.currency,CASE WHEN $3='tier' THEN t.label WHEN $3='week' THEN date_trunc('week',o.created_at)::date::text ELSE o.order_type END AS grp,count(distinct o.user_id) AS people,
               COALESCE(SUM(o.amount_minor), 0) AS total_minor,
               COUNT(*) AS orders
-         FROM prop_account_orders o
+         FROM prop_account_orders o LEFT JOIN accounts a ON (a.id,a.firm_id)=(o.account_id,o.firm_id)
+         LEFT JOIN prop_tiers t ON (t.id,t.firm_id)=(a.tier_id,a.firm_id)
         WHERE o.firm_id = $1 AND o.status = 'paid'
           AND o.created_at > now() - ($2 || ' days')::interval
-        GROUP BY o.order_type ORDER BY total_minor DESC`,
-      [ctx.firmId, String(days)],
+        GROUP BY 1,2,3 ORDER BY total_minor DESC`,
+      [ctx.firmId, days, input.group_by],
     );
     const rows = r.rows.map((x: Record<string, unknown>) => ({
-      type: x.type,
-      revenue_minor: Number(x.total_minor),
-      orders: Number(x.orders),
+      type: Number(x.people) < 5 ? 'under 5' : x.type,
+      group: Number(x.people) < 5 ? 'under 5' : x.grp,
+      currency: x.currency,
+      revenue_minor: Number(x.people) < 5 ? null : Number(x.total_minor),
+      orders: Number(x.people) < 5 ? null : Number(x.orders),
     }));
-    const total = rows.reduce((a, b) => a + b.revenue_minor, 0);
+    const total = r.rows.reduce((a, b) => a + Number(b.total_minor), 0);
     return singleResult(
-      { window: input.window, currency: 'USD', by_type: rows, total_minor: total },
-      `Revenue ${input.window}: ${total} minor units`,
+      {
+        window: input.window,
+        currency: rows[0]?.currency ?? null,
+        by_type: rows,
+        total_minor: new Set(rows.map((r) => r.currency)).size > 1 ? null : total,
+      },
+      'Revenue by fee type',
       { fieldClasses: ['P3'] },
     );
   },
@@ -196,27 +258,60 @@ tool({
 tool({
   name: 'get_performance_summary',
   tier: 'R',
-  description: 'Simulated P&L shape across traders: daily and cumulative, distribution buckets, by tier, top-10 share (pseudonymised).',
+  description:
+    'Simulated P&L shape across traders: daily and cumulative, distribution buckets, by tier, top-10 share (pseudonymised).',
   scopeGroups: READ_GROUPS,
   rateClass: 'heavy',
   schema: z.object({ window: windowSchema }),
   handler: async (ctx, client, input: { window: '7d' | '30d' | '90d' }) => {
+    const params = [ctx.firmId, windowToDays(input.window)];
     const top = await client.query(
-      `SELECT a.user_id, COALESCE(SUM(a.pnl_minor), 0) AS pnl
-         FROM accounts a WHERE a.firm_id = $1
-        GROUP BY a.user_id ORDER BY pnl DESC LIMIT 10`,
-      [ctx.firmId],
+      `SELECT a.user_id,sum(t.pnl_minor) AS pnl FROM trades t JOIN accounts a
+      ON (a.id,a.firm_id)=(t.account_id,t.firm_id) WHERE a.firm_id=$1 AND t.opened_at>=now()-$2::int*interval '1 day'
+      GROUP BY a.user_id ORDER BY pnl DESC LIMIT 10`,
+      params,
     );
     const total = await client.query(
-      `SELECT COALESCE(SUM(pnl_minor), 0) AS all_pnl FROM accounts WHERE firm_id = $1`,
-      [ctx.firmId],
+      `SELECT sum(pnl_minor) AS all_pnl FROM trades WHERE firm_id=$1 AND opened_at>=now()-$2::int*interval '1 day'`,
+      params,
+    );
+    const daily = await client.query(
+      `SELECT opened_at::date AS day,sum(pnl_minor) AS pnl_minor,sum(sum(pnl_minor)) OVER(ORDER BY opened_at::date) AS cumulative_minor
+      FROM trades WHERE firm_id=$1 AND opened_at>=now()-$2::int*interval '1 day' GROUP BY 1 ORDER BY 1`,
+      params,
+    );
+    const tiers = await client.query(
+      `SELECT t.label,count(DISTINCT a.user_id) AS people,sum(tr.pnl_minor) AS pnl_minor FROM trades tr JOIN accounts a
+       ON (a.id,a.firm_id)=(tr.account_id,tr.firm_id) LEFT JOIN prop_tiers t ON (t.id,t.firm_id)=(a.tier_id,a.firm_id)
+       WHERE tr.firm_id=$1 AND tr.opened_at>=now()-$2::int*interval '1 day' GROUP BY 1`,
+      params,
+    );
+    const distribution = await client.query(
+      `SELECT sign(pnl) AS bucket,count(*)::int AS traders FROM
+      (SELECT sum(t.pnl_minor) AS pnl FROM trades t JOIN accounts a ON (a.id,a.firm_id)=(t.account_id,t.firm_id)
+      WHERE a.firm_id=$1 AND t.opened_at>=now()-$2::int*interval '1 day' GROUP BY a.user_id) q GROUP BY 1`,
+      params,
     );
     const allPnl = Number(total.rows[0]?.all_pnl ?? 0);
     const topPnl = top.rows.reduce((a: number, b: Record<string, unknown>) => a + Number(b.pnl), 0);
-    const traderRefs = await refsFor(client, ctx.firmId, 'trader', top.rows.map((x) => Number(x.user_id)));
+    const traderRefs = await refsFor(
+      client,
+      ctx.firmId,
+      'trader',
+      top.rows.map((x) => Number(x.user_id)),
+    );
     return singleResult(
       {
         window: input.window,
+        daily: daily.rows,
+        by_tier: tiers.rows.map((x) =>
+          Number(x.people) < 5
+            ? { label: 'under 5', pnl_minor: null }
+            : { label: x.label, pnl_minor: x.pnl_minor },
+        ),
+        distribution: distribution.rows.map((x) =>
+          x.traders < 5 ? { bucket: 'under 5', traders: 'under 5' } : x,
+        ),
         total_simulated_pnl_minor: allPnl,
         top10_share: allPnl !== 0 ? round3(topPnl / allPnl) : null,
         top10_traders: top.rows.map((x) => ({
@@ -233,7 +328,8 @@ tool({
 tool({
   name: 'get_watchlist',
   tier: 'R',
-  description: 'Highest-risk accounts for the ops team: score, band, factor list. Mirrors the FirmAnalytics watchlist shape.',
+  description:
+    'Highest-risk accounts for the ops team: score, band, factor list. Mirrors the FirmAnalytics watchlist shape.',
   scopeGroups: READ_GROUPS,
   rateClass: 'heavy',
   schema: z.object({
@@ -260,12 +356,19 @@ tool({
         ORDER BY rp.score DESC LIMIT $${params.length + 1}`,
       [...params, input.limit],
     );
-    const accRefs = await refsFor(client, ctx.firmId, 'account', r.rows.map((x) => Number(x.account_id)));
+    const accRefs = await refsFor(
+      client,
+      ctx.firmId,
+      'account',
+      r.rows.map((x) => Number(x.account_id)),
+    );
     const rows = r.rows.map((x: Record<string, unknown>) => ({
       account_ref: accRefs.get(Number(x.account_id)),
       score: Number(x.score),
       band: x.band,
-      factors: Array.isArray(x.factors) ? (x.factors as unknown[]).map((f) => untrustedText(String(f), 120)) : [],
+      factors: Array.isArray(x.factors)
+        ? (x.factors as unknown[]).map((f) => untrustedText(String(f), 120))
+        : [],
     }));
     return singleResult({ rows }, `${rows.length} watchlist rows`, { fieldClasses: ['P1', 'P3'] });
   },
@@ -289,23 +392,40 @@ tool({
     ...paginationSchema,
   }),
   refInputs: { tier: 'tier', account_ref: 'account' },
-  handler: async (ctx, client, input: {
-    window: '7d' | '30d' | '90d'; severity?: string; rule?: string; tier?: string;
-    account_ref?: string; limit: number; cursor?: string;
-  }) => {
+  handler: async (
+    ctx,
+    client,
+    input: {
+      window: '7d' | '30d' | '90d';
+      severity?: string;
+      rule?: string;
+      tier?: string;
+      account_ref?: string;
+      limit: number;
+      cursor?: string;
+    },
+  ) => {
     const offset = decodeCursor(input.cursor);
     const params: unknown[] = [ctx.firmId, String(windowToDays(input.window))];
     const where: string[] = ['v.firm_id = $1', `v.created_at > now() - ($2 || ' days')::interval`];
     let i = 3;
-    if (input.severity) { where.push(`v.severity = $${i++}`); params.push(input.severity); }
-    if (input.rule) { where.push(`v.rule_type = $${i++}`); params.push(input.rule); }
+    if (input.severity) {
+      where.push(`v.severity = $${i++}`);
+      params.push(input.severity);
+    }
+    if (input.rule) {
+      where.push(`v.rule_type = $${i++}`);
+      params.push(input.rule);
+    }
     if (input.account_ref) {
       const accId = await resolveRef(client, ctx.firmId, 'account', input.account_ref);
-      where.push(`v.account_id = $${i++}`); params.push(accId);
+      where.push(`v.account_id = $${i++}`);
+      params.push(accId);
     }
     if (input.tier) {
       const tierId = await resolveRef(client, ctx.firmId, 'tier', input.tier);
-      where.push(`a.tier_id = $${i++}`); params.push(tierId);
+      where.push(`a.tier_id = $${i++}`);
+      params.push(tierId);
     }
     const r = await client.query(
       // eslint-disable-next-line no-restricted-syntax -- vetted: only $n placeholders from the param counter are interpolated; all values bound via params[]
@@ -316,9 +436,24 @@ tool({
         ORDER BY v.created_at DESC LIMIT $${i++} OFFSET $${i++}`,
       [...params, input.limit + 1, offset],
     );
-    const vioRefs = await refsFor(client, ctx.firmId, 'violation', r.rows.map((x) => Number(x.id)));
-    const accRefs = await refsFor(client, ctx.firmId, 'account', r.rows.map((x) => Number(x.account_id)));
-    const trdRefs = await refsFor(client, ctx.firmId, 'trader', r.rows.map((x) => Number(x.user_id)));
+    const vioRefs = await refsFor(
+      client,
+      ctx.firmId,
+      'violation',
+      r.rows.map((x) => Number(x.id)),
+    );
+    const accRefs = await refsFor(
+      client,
+      ctx.firmId,
+      'account',
+      r.rows.map((x) => Number(x.account_id)),
+    );
+    const trdRefs = await refsFor(
+      client,
+      ctx.firmId,
+      'trader',
+      r.rows.map((x) => Number(x.user_id)),
+    );
     let rows = r.rows.map((x: Record<string, unknown>) => ({
       violation_ref: vioRefs.get(Number(x.id)),
       account_ref: accRefs.get(Number(x.account_id)) ?? null,
@@ -365,6 +500,16 @@ tool({
     return singleResult(
       {
         window: input.window,
+        near_limit_accounts: Number(
+          (
+            await client.query(
+              `SELECT count(*) AS n FROM accounts a JOIN prop_tiers t ON (a.tier_id,a.firm_id)=(t.id,t.firm_id)
+          WHERE a.firm_id=$1 AND a.status='active' AND ((t.soft_daily_drawdown_minor>0 AND a.daily_start_balance_minor-a.equity_minor>=0.8*t.soft_daily_drawdown_minor)
+            OR (t.hard_loss_limit_minor>0 AND t.starting_balance_minor-a.balance_minor>=0.8*t.hard_loss_limit_minor))`,
+              [ctx.firmId],
+            )
+          ).rows[0].n,
+        ),
         by_day: byDay.rows.map((x: Record<string, unknown>) => ({
           day: x.day instanceof Date ? x.day.toISOString().slice(0, 10) : String(x.day),
           count: Number(x.n),
@@ -385,34 +530,33 @@ tool({
   rateClass: 'read',
   schema: z.object({
     threshold: z.number().min(0).max(1).default(0.8),
-    limit: z.number().int().min(1).max(100).default(25),
+    ...paginationSchema,
   }),
-  handler: async (ctx, client, input: { threshold: number; limit: number }) => {
+  handler: async (ctx, client, input: { threshold: number; limit: number; cursor?: string }) => {
     const r = await client.query(
-      `SELECT a.id,
-              CASE WHEN t.soft_daily_drawdown_minor > 0 AND a.daily_start_balance_minor IS NOT NULL
-                    THEN GREATEST(0, a.daily_start_balance_minor - a.equity_minor)::numeric / t.soft_daily_drawdown_minor
-                   ELSE 0 END AS daily_used_frac,
-              CASE WHEN t.hard_loss_limit_minor > 0 AND t.starting_balance_minor IS NOT NULL
-                    THEN GREATEST(0, t.starting_balance_minor - a.balance_minor)::numeric / t.hard_loss_limit_minor
-                   ELSE 0 END AS hard_used_frac
-         FROM accounts a JOIN prop_tiers t ON t.id = a.tier_id AND t.firm_id = a.firm_id
-        WHERE a.firm_id = $1 AND a.status = 'active'`,
-      [ctx.firmId],
+      `SELECT * FROM (
+        SELECT a.id,
+          CASE WHEN t.soft_daily_drawdown_minor>0 THEN greatest(0,a.daily_start_balance_minor-a.equity_minor)::numeric/t.soft_daily_drawdown_minor ELSE 0 END AS daily,
+          CASE WHEN t.hard_loss_limit_minor>0 THEN greatest(0,t.starting_balance_minor-a.balance_minor)::numeric/t.hard_loss_limit_minor ELSE 0 END AS hard
+        FROM accounts a JOIN prop_tiers t ON (t.firm_id,t.id)=(a.firm_id,a.tier_id)
+        WHERE a.firm_id=$1 AND a.status='active') s
+        WHERE greatest(daily,hard)>=$2 ORDER BY greatest(daily,hard) DESC,id LIMIT $3 OFFSET $4`,
+      [ctx.firmId, input.threshold, input.limit + 1, decodeCursor(input.cursor)],
     );
     const rows = r.rows
-      .map((x: Record<string, unknown>) => ({
-        account_id: Number(x.id),
-        daily: Number(x.daily_used_frac),
-        hard: Number(x.hard_used_frac),
-      }))
-      .filter((x) => x.daily >= input.threshold || x.hard >= input.threshold)
-      .sort((a, b) => Math.max(b.daily, b.hard) - Math.max(a.daily, a.hard))
-      .slice(0, input.limit);
-    const accRefs = await refsFor(client, ctx.firmId, 'account', rows.map((x) => x.account_id));
+      .slice(0, input.limit)
+      .map((x) => ({ account_id: Number(x.id), daily: Number(x.daily), hard: Number(x.hard) }));
+    const accRefs = await refsFor(
+      client,
+      ctx.firmId,
+      'account',
+      rows.map((x) => x.account_id),
+    );
     return singleResult(
       {
         threshold: input.threshold,
+        next_cursor:
+          r.rows.length > input.limit ? encodeCursor(decodeCursor(input.cursor) + input.limit) : null,
         rows: rows.map((x) => ({
           account_ref: accRefs.get(x.account_id),
           drawdown_used_fraction: round3(Math.max(x.daily, x.hard)),
@@ -420,7 +564,7 @@ tool({
         })),
       },
       `${rows.length} near-limit accounts`,
-      { fieldClasses: ['P1', 'P3'] },
+      { fieldClasses: ['P1', 'P3'], rowCount: rows.length },
     );
   },
 });
@@ -436,18 +580,25 @@ tool({
     const offset = decodeCursor(input.cursor);
     const params: unknown[] = [ctx.firmId];
     let catClause = '';
-    if (input.category) { catClause = 'AND rp.category = $2'; params.push(input.category); }
+    if (input.category) {
+      catClause = 'AND rp.category = $2';
+      params.push(input.category);
+    }
     params.push(input.limit + 1, offset);
     const r = await client.query(
       // eslint-disable-next-line no-restricted-syntax -- vetted: only $n placeholders from the param counter are interpolated; all values bound via params[]
-      `SELECT DISTINCT ON (rp.user_id) rp.user_id, rp.category, rp.confidence, rp.reasoning, rp.computed_at
+      `SELECT * FROM (SELECT DISTINCT ON (rp.user_id) rp.user_id, rp.category, rp.confidence, rp.reasoning, rp.computed_at
          FROM risk_profiles rp
-        WHERE rp.firm_id = $1 ${catClause}
-        ORDER BY rp.user_id, rp.computed_at DESC
+        WHERE rp.firm_id = $1 ORDER BY rp.user_id, rp.computed_at DESC) rp WHERE true ${catClause} ORDER BY rp.user_id
         LIMIT $${params.length - 1} OFFSET $${params.length}`,
       params,
     );
-    const trdRefs = await refsFor(client, ctx.firmId, 'trader', r.rows.map((x) => Number(x.user_id)));
+    const trdRefs = await refsFor(
+      client,
+      ctx.firmId,
+      'trader',
+      r.rows.map((x) => Number(x.user_id)),
+    );
     let rows = r.rows.map((x: Record<string, unknown>) => ({
       trader_ref: trdRefs.get(Number(x.user_id)),
       category: x.category,
@@ -480,7 +631,10 @@ tool({
     const offset = decodeCursor(input.cursor);
     const params: unknown[] = [ctx.firmId];
     let stClause = '';
-    if (input.status) { stClause = 'AND status = $2'; params.push(input.status); }
+    if (input.status) {
+      stClause = 'AND status = $2';
+      params.push(input.status);
+    }
     params.push(input.limit + 1, offset);
     const r = await client.query(
       // eslint-disable-next-line no-restricted-syntax -- vetted: only $n placeholders from the param counter are interpolated; all values bound via params[]
@@ -490,7 +644,12 @@ tool({
         ORDER BY created_at DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
       params,
     );
-    const flagRefs = await refsFor(client, ctx.firmId, 'flag', r.rows.map((x) => Number(x.id)));
+    const flagRefs = await refsFor(
+      client,
+      ctx.firmId,
+      'flag',
+      r.rows.map((x) => Number(x.id)),
+    );
     const allMembers = r.rows.flatMap((x) => (x.member_user_ids as number[] | null) ?? []);
     const trdRefs = await refsFor(client, ctx.firmId, 'trader', allMembers.map(Number));
     let rows = r.rows.map((x: Record<string, unknown>) => ({

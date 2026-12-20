@@ -226,36 +226,15 @@ CREATE TABLE IF NOT EXISTS mcp_rate_counters (
 CREATE INDEX IF NOT EXISTS mcp_rate_counters_window_end ON mcp_rate_counters (window_end);
 
 -- ---------------------------------------------------------------------------
--- Tenancy on the existing prop tables (Variant S, spec 2.4). Idempotent:
--- add firm_id columns only where missing. Backfill is a separate, human step.
--- ---------------------------------------------------------------------------
-DO $$
-DECLARE
-  t text;
-  firm_tables text[] := ARRAY[
-    'accounts', 'prop_tiers', 'prop_rule_violations', 'prop_account_orders',
-    'risk_profiles', 'group_trading_flags', 'crm_notes', 'crm_tasks'
-  ];
-BEGIN
-  FOREACH t IN ARRAY firm_tables LOOP
-    IF to_regclass('public.' || t) IS NOT NULL THEN
-      EXECUTE format(
-        'ALTER TABLE public.%I ADD COLUMN IF NOT EXISTS firm_id uuid REFERENCES firms(id)',
-        t
-      );
-    END IF;
-  END LOOP;
-END $$;
-
+-- Business data lives in a separate projection schema (0002).
+-- Never alter the application's global tables or change its policies here.
 -- Row level security on every firm-owned table (spec 2.5 layer 3).
 DO $$
 DECLARE
   t text;
    rls_tables text[] := ARRAY[
     'partner_refs', 'partner_proposals', 'mcp_audit_log', 'mcp_account_tags',
-    'partner_reports', 'partner_alerts', 'partner_reviews', 'accounts',
-    'prop_tiers', 'prop_rule_violations', 'prop_account_orders',
-    'risk_profiles', 'group_trading_flags', 'crm_notes', 'crm_tasks'
+    'partner_reports', 'partner_alerts', 'partner_reviews'
   ];
 BEGIN
   FOREACH t IN ARRAY rls_tables LOOP
@@ -292,40 +271,7 @@ BEGIN
   END IF;
 END $$;
 
--- Read role: SELECT only (spec 8.9.1). Table owner grants after migrations run.
-DO $$
-DECLARE t text;
-BEGIN
-  FOR t IN SELECT tablename FROM pg_tables WHERE schemaname = 'public' LOOP
-    EXECUTE format('GRANT SELECT ON public.%I TO kairos_mcp_read', t);
-  END LOOP;
-  EXECUTE 'REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA public FROM kairos_mcp_read';
-END $$;
-
--- Write role: INSERT/UPDATE on connector tables only (spec 8.9.2).
-DO $$
-DECLARE
-  t text;
-  writable text[] := ARRAY[
-    'partner_api_keys', 'partner_refs', 'partner_proposals', 'mcp_audit_log',
-    'mcp_account_tags', 'partner_reports', 'partner_alerts', 'partner_reviews',
-    'mcp_kill_switch', 'mcp_rate_counters', 'firms'
-  ];
-BEGIN
-  FOREACH t IN ARRAY writable LOOP
-    IF to_regclass('public.' || t) IS NOT NULL THEN
-      EXECUTE format('GRANT SELECT, INSERT, UPDATE ON public.%I TO kairos_mcp_write', t);
-    END IF;
-  END LOOP;
-  -- Read access to the prop tables so reads and writes share connection logic;
-  -- strictly never any write grant on them.
-  EXECUTE 'GRANT SELECT ON ALL TABLES IN SCHEMA public TO kairos_mcp_write';
-  -- Sequences needed for INSERT defaults (mcp_audit_log.id is bigserial).
-  EXECUTE 'GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO kairos_mcp_write';
-  -- mcp_audit_log immutability (spec 6.4): no UPDATE or DELETE for anyone but maint.
-  EXECUTE 'REVOKE UPDATE, DELETE, TRUNCATE ON public.mcp_audit_log FROM kairos_mcp_write';
-  EXECUTE 'REVOKE UPDATE, DELETE, TRUNCATE ON public.mcp_audit_log FROM kairos_mcp_read';
-END $$;
+-- Exact object grants are applied in 0002. No schema-wide SELECT.
 
 -- Statement timeouts on the MCP roles (spec 7.2). Requires CREATEROLE or
 -- superuser; skip gracefully when the migrator lacks the privilege so the

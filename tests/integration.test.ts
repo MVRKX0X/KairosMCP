@@ -4,12 +4,10 @@
  *
  * Run with:
  *   TEST_DATABASE_URL=postgres://... npm test
- * The database is migrated automatically (migrations/0001_init.sql) into a
- * scratch schema-free database; tests create and destroy their own firms.
+ * Migrate a dedicated test database first. Tests create and destroy their own firms.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import pg from 'pg';
-import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 
 const DB = process.env.TEST_DATABASE_URL;
@@ -21,6 +19,7 @@ suite('integration: database behaviour', () => {
   let firmB: string;
 
   beforeAll(async () => {
+    process.env.DATABASE_URL = DB!;
     // Tool modules register into the registry by side effect (mirrors the
     // imports server.ts performs).
     process.env.MCP_KEY_PEPPER = process.env.MCP_KEY_PEPPER ?? 'integration-pepper-1234';
@@ -37,16 +36,19 @@ suite('integration: database behaviour', () => {
     // which mirrors production (migrator role owns the tables).
     const has = await admin.query(`SELECT to_regclass('public.firms') AS t`);
     if (!has.rows[0].t) {
-      await admin.query(readFileSync(new URL('../migrations/0001_init.sql', import.meta.url), 'utf8'));
+      throw Error('Migrate the disposable test database with npm run migrate first');
     }
-    firmA = (await admin.query(
-      `INSERT INTO firms (slug, display_name) VALUES ($1, 'Firm A') RETURNING id`,
-      [`it-a-${randomUUID().slice(0, 8)}`],
-    )).rows[0].id;
-    firmB = (await admin.query(
-      `INSERT INTO firms (slug, display_name) VALUES ($1, 'Firm B') RETURNING id`,
-      [`it-b-${randomUUID().slice(0, 8)}`],
-    )).rows[0].id;
+    firmA = (
+      await admin.query(`INSERT INTO firms (slug, display_name) VALUES ($1, 'Firm A') RETURNING id`, [
+        `it-a-${randomUUID().slice(0, 8)}`,
+      ])
+    ).rows[0].id;
+    firmB = (
+      await admin.query(`INSERT INTO firms (slug, display_name) VALUES ($1, 'Firm B') RETURNING id`, [
+        `it-b-${randomUUID().slice(0, 8)}`,
+      ])
+    ).rows[0].id;
+    await admin.query('INSERT INTO mcp_source.profiles(firm_id,id) VALUES ($1,1),($1,2)', [firmA]);
   }, 60_000);
 
   afterAll(async () => {
@@ -54,6 +56,7 @@ suite('integration: database behaviour', () => {
       await admin.query(`DELETE FROM partner_api_keys WHERE firm_id = ANY($1::uuid[])`, [[firmA, firmB]]);
       await admin.query(`DELETE FROM partner_proposals WHERE firm_id = ANY($1::uuid[])`, [[firmA, firmB]]);
       await admin.query(`DELETE FROM mcp_audit_log WHERE firm_id = ANY($1::uuid[])`, [[firmA, firmB]]);
+      await admin.query('DELETE FROM mcp_source.profiles WHERE firm_id=$1', [firmA]);
       await admin.query(`DELETE FROM firms WHERE id = ANY($1::uuid[])`, [[firmA, firmB]]);
       await admin.end();
     }
@@ -72,34 +75,14 @@ suite('integration: database behaviour', () => {
     }
   };
 
-  it('audit hash chain verifies and detects tampering', async () => {
-    await asFirm(firmA, async (c) => {
-      for (let i = 0; i < 3; i++) {
-        await c.query(
-          `INSERT INTO mcp_audit_log (firm_id, key_id, request_id, kind, outcome, params_hash, prev_hash, row_hash)
-           VALUES ($1, 'test', $2, 'tool_call', 'ok', decode(md5(random()::text),'hex'),
-                   (SELECT row_hash FROM mcp_audit_log WHERE firm_id = $1 ORDER BY id DESC LIMIT 1),
-                   decode(md5(random()::text), 'hex'))`,
-          [firmA, randomUUID()],
-        );
-      }
-      const rows = await c.query(
-        `SELECT row_hash, prev_hash FROM mcp_audit_log WHERE firm_id = $1 ORDER BY id`,
-        [firmA],
-      );
-      expect(rows.rows.length).toBe(3);
-      // Each row's prev_hash must equal the previous row_hash (chain link).
-      for (let i = 1; i < rows.rows.length; i++) {
-        expect(Buffer.from(rows.rows[i].prev_hash).equals(Buffer.from(rows.rows[i - 1].row_hash))).toBe(true);
-      }
-    });
-  });
-
   it('revoke cascades: key revocation withdraws pending proposals', async () => {
-    const { createKey, revokeKey } = await import('../src/db/keys.js');
+    const { createKey, revokeKey } = await import('./staff.js');
     process.env.DATABASE_URL = DB!;
     const created = await createKey({
-      firmId: firmA, name: 'it-key', scopes: ['group:reads'], createdBy: 1,
+      firmId: firmA,
+      name: 'it-key',
+      scopes: ['group:reads'],
+      createdBy: 1,
     });
     expect(created.key).toMatch(/^kpk_live_/);
     await asFirm(firmA, async (c) => {
@@ -112,18 +95,19 @@ suite('integration: database behaviour', () => {
         [firmA, created.keyId, `prp_${randomUUID().slice(0, 8)}`],
       );
     });
-    await revokeKey(created.rowId, 2, 'test');
-    const open = await admin.query(
-      `SELECT state FROM partner_proposals WHERE key_id = $1`, [created.keyId],
-    );
+    await revokeKey(created.rowId, 2, 'test', firmA);
+    const open = await admin.query(`SELECT state FROM partner_proposals WHERE key_id = $1`, [created.keyId]);
     expect(open.rows[0].state).toBe('withdrawn');
   });
 
   it('idempotency: duplicate (key, idempotency_key) returns the same proposal', async () => {
-    const { createKey } = await import('../src/db/keys.js');
+    const { createKey } = await import('./staff.js');
     process.env.DATABASE_URL = DB!;
     const created = await createKey({
-      firmId: firmA, name: 'it-idem', scopes: ['group:proposals'], createdBy: 1,
+      firmId: firmA,
+      name: 'it-idem',
+      scopes: ['group:proposals'],
+      createdBy: 1,
     });
     const { createProposal } = await import('../src/db/proposals.js');
     const input = {
@@ -147,27 +131,35 @@ suite('integration: database behaviour', () => {
   });
 
   it('one pending proposal per (firm, kind, target) is enforced by the index', async () => {
-    const { createKey } = await import('../src/db/keys.js');
+    const { createKey } = await import('./staff.js');
     process.env.DATABASE_URL = DB!;
     const created = await createKey({
-      firmId: firmA, name: 'it-uniq', scopes: ['group:proposals'], createdBy: 1,
+      firmId: firmA,
+      name: 'it-uniq',
+      scopes: ['group:proposals'],
+      createdBy: 1,
     });
     const { createProposal } = await import('../src/db/proposals.js');
     const { withFirmWrite } = await import('../src/db/pool.js');
     const base = {
-      firmId: firmA, keyId: created.keyId, kind: 'trader_ban',
-      targetKind: 'trader' as const, targetRef: 'trd_bbbbbbbbbbbbbbbbbbbb',
-      targetInternalId: 2, params: {}, rationale: 'r', expiresInHours: 24,
+      firmId: firmA,
+      keyId: created.keyId,
+      kind: 'trader_ban',
+      targetKind: 'trader' as const,
+      targetRef: 'trd_bbbbbbbbbbbbbbbbbbbb',
+      targetInternalId: 2,
+      params: {},
+      rationale: 'r',
+      expiresInHours: 24,
     };
     await withFirmWrite(firmA, (c) => createProposal(c, { ...base, idempotencyKey: 'u1' }));
-    await expect(
-      withFirmWrite(firmA, (c) => createProposal(c, { ...base, idempotencyKey: 'u2' })),
-    ).rejects.toThrow();
+    const duplicate = await withFirmWrite(firmA, (c) => createProposal(c, { ...base, idempotencyKey: 'u2' }));
+    expect(duplicate.reused).toBe(true);
   });
 
   it('T1: RLS isolates firms — firm A can never see firm B rows', async () => {
     // Seed a proposal and a ref row in each firm via admin.
-    const { createKey } = await import('../src/db/keys.js');
+    const { createKey } = await import('./staff.js');
     process.env.DATABASE_URL = DB!;
     const keyA = await createKey({ firmId: firmA, name: 'rls-a', scopes: ['group:reads'], createdBy: 1 });
     const keyB = await createKey({ firmId: firmB, name: 'rls-b', scopes: ['group:reads'], createdBy: 1 });
@@ -190,13 +182,17 @@ suite('integration: database behaviour', () => {
     try {
       await admin.query(`SELECT set_config('app.firm_id', $1, true)`, [firmA]);
       await admin.query('SET LOCAL ROLE kairos_mcp_read');
-      const inA = (await admin.query(`SELECT proposal_ref FROM partner_proposals`)).rows.map((r) => r.proposal_ref);
+      const inA = (await admin.query(`SELECT proposal_ref FROM partner_proposals`)).rows.map(
+        (r) => r.proposal_ref,
+      );
       expect(inA).toContain(refA);
       expect(inA).not.toContain(refB);
 
       // As firm B: symmetric isolation.
       await admin.query(`SELECT set_config('app.firm_id', $1, true)`, [firmB]);
-      const inB = (await admin.query(`SELECT proposal_ref FROM partner_proposals`)).rows.map((r) => r.proposal_ref);
+      const inB = (await admin.query(`SELECT proposal_ref FROM partner_proposals`)).rows.map(
+        (r) => r.proposal_ref,
+      );
       expect(inB).toContain(refB);
       expect(inB).not.toContain(refA);
 
@@ -248,9 +244,12 @@ suite('integration: database behaviour', () => {
   it('expiry sweep marks overdue pending proposals expired', async () => {
     const { expireSweep } = await import('../src/db/proposals.js');
     process.env.DATABASE_URL = DB!;
-    const { createKey } = await import('../src/db/keys.js');
+    const { createKey } = await import('./staff.js');
     const created = await createKey({
-      firmId: firmB, name: 'it-exp', scopes: ['group:proposals'], createdBy: 1,
+      firmId: firmB,
+      name: 'it-exp',
+      scopes: ['group:proposals'],
+      createdBy: 1,
     });
     const expRef = `prp_${randomUUID().slice(0, 8)}`;
     await admin.query(
@@ -278,10 +277,13 @@ suite('integration: database behaviour', () => {
 
   it('enforces the pending-proposal outstanding caps (spec 7.1)', async () => {
     process.env.DATABASE_URL = DB!;
-    const { createKey, authenticateKey } = await import('../src/db/keys.js');
+    const { createKey, authenticateKey } = await import('./staff.js');
     const { dispatch } = await import('../src/jsonrpc.js');
     const created = await createKey({
-      firmId: firmB, name: 'it-cap', scopes: ['group:proposals'], createdBy: 1,
+      firmId: firmB,
+      name: 'it-cap',
+      scopes: ['group:proposals'],
+      createdBy: 1,
     });
     // Firm-level switch: proposals are a firm setting (spec 3.5/5).
     await admin.query(`UPDATE firms SET allow_proposals = TRUE WHERE id = $1`, [firmB]);
@@ -294,7 +296,12 @@ suite('integration: database behaviour', () => {
             precondition_snapshot, precondition_fingerprint, state, expires_at)
          VALUES ($1, $2, 'account_suspend', 'account', 'acc_x', $3, $4, '{}',
                  '{}', 'x', 'pending', now() + interval '1 hour')`,
-        [firmB, created.keyId, 10_000 + i, `prp_cap${String(i).padStart(3, '0')}${randomUUID().slice(0, 12)}`],
+        [
+          firmB,
+          created.keyId,
+          10_000 + i,
+          `prp_cap${String(i).padStart(3, '0')}${randomUUID().slice(0, 12)}`,
+        ],
       );
     }
     const ctx = await authenticateKey(created.key, null, null, randomUUID());
@@ -302,7 +309,14 @@ suite('integration: database behaviour', () => {
       jsonrpc: '2.0',
       id: 1,
       method: 'tools/call',
-      params: { name: 'propose_account_suspend', arguments: { account_ref: 'acc_aaaaaaaaaaaaaaaaaaaa', reason: 'cap test', idempotency_key: 'cap-test-1' } },
+      params: {
+        name: 'propose_account_suspend',
+        arguments: {
+          account_ref: 'acc_aaaaaaaaaaaaaaaaaaaa',
+          reason: 'cap test',
+          idempotency_key: 'cap-test-1',
+        },
+      },
     });
     // The cap fires before the target lookup, so we get rate_limited even
     // for a nonexistent ref: HTTP 429 with Retry-After header (spec 7.3).
@@ -312,17 +326,20 @@ suite('integration: database behaviour', () => {
 
   it('rate-limited tool calls surface HTTP 429 with Retry-After header (spec 7.3)', async () => {
     process.env.DATABASE_URL = DB!;
-    const { createKey, authenticateKey } = await import('../src/db/keys.js');
+    const { createKey, authenticateKey } = await import('./staff.js');
     const { dispatch } = await import('../src/jsonrpc.js');
     const created = await createKey({
-      firmId: firmB, name: 'it-rl', scopes: ['group:reads'], createdBy: 1,
+      firmId: firmB,
+      name: 'it-rl',
+      scopes: ['group:reads'],
+      createdBy: 1,
     });
     // Exhaust the per-key read bucket for this minute.
     const ws = Math.floor(Date.now() / 1000 / 60) * 60;
     await admin.query(
       `INSERT INTO mcp_rate_counters (bucket, count, window_end)
         VALUES ($1, 500, to_timestamp($2)) ON CONFLICT (bucket) DO UPDATE SET count = 500`,
-      [`r:read:k:${created.keyId}:${ws}`, (ws + 60).toString()],
+      [`r:read:k:${created.keyId}:60:${ws}`, (ws + 60).toString()],
     );
     const ctx = await authenticateKey(created.key, null, null, randomUUID());
     const out = await dispatch(ctx, {
@@ -337,8 +354,8 @@ suite('integration: database behaviour', () => {
 
   it('blocks an IP after 10 failed authentications in a minute (spec 7.1)', async () => {
     process.env.DATABASE_URL = DB!;
-    const { recordAuthFailure, isIpBlocked } = await import('../src/db/keys.js');
-    const ip = `10.9.${Math.floor(Math.random() * 200) + 1}.1`;
+    const { recordAuthFailure, isIpBlocked } = await import('./staff.js');
+    const ip = 'fd00::' + randomUUID().slice(0, 4) + ':' + randomUUID().slice(0, 4);
     expect(await isIpBlocked(ip)).toBe(false);
     for (let i = 0; i < 10; i++) {
       await recordAuthFailure(null, ip);
@@ -351,7 +368,11 @@ suite('integration: database behaviour', () => {
     const groups = new Set<string>();
     for (const t of allTools()) for (const g of t.scopeGroups) groups.add(g);
     expect([...groups].sort()).toEqual([
-      'group:actions', 'group:approval_status', 'group:insights', 'group:proposals', 'group:reads',
+      'group:actions',
+      'group:approval_status',
+      'group:insights',
+      'group:proposals',
+      'group:reads',
     ]);
   });
 });

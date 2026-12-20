@@ -14,11 +14,19 @@ import type pg from 'pg';
 const GROUPS = ['group:insights'];
 
 type Handler = (ctx: FirmContext, client: pg.PoolClient, input: never) => Promise<ToolResult>;
-function tool(def: Omit<Parameters<typeof registerTool>[0], 'handler' | 'inputSchema'> & { schema: z.ZodTypeAny; handler: Handler }) {
+function tool(
+  def: Omit<Parameters<typeof registerTool>[0], 'handler' | 'inputSchema'> & {
+    schema: z.ZodTypeAny;
+    handler: Handler;
+  },
+) {
   registerTool({
-    name: def.name, tier: def.tier, description: def.description,
-    scopeGroups: def.scopeGroups, rateClass: def.rateClass,
-    inputSchema: (def.schema instanceof z.ZodObject ? def.schema.strict() : def.schema),
+    name: def.name,
+    tier: def.tier,
+    description: def.description,
+    scopeGroups: def.scopeGroups,
+    rateClass: def.rateClass,
+    inputSchema: def.schema instanceof z.ZodObject ? def.schema.strict() : def.schema,
     ...(def.refInputs ? { refInputs: def.refInputs } : {}),
     handler: def.handler as never,
   });
@@ -27,7 +35,8 @@ function tool(def: Omit<Parameters<typeof registerTool>[0], 'handler' | 'inputSc
 tool({
   name: 'summarise_period',
   tier: 'R',
-  description: 'Weekly or daily operations digest as a structure: KPI deltas vs previous period, breaches, rewards queue, funnel changes, open alerts.',
+  description:
+    'Weekly or daily operations digest as a structure: KPI deltas vs previous period, breaches, rewards queue, funnel changes, open alerts.',
   scopeGroups: GROUPS,
   rateClass: 'heavy',
   schema: z.object({ window: windowSchema }),
@@ -35,14 +44,17 @@ tool({
     const days = windowToDays(input.window);
     const kpi = async (offsetDays: number) => {
       const r = await client.query(
-        `SELECT COUNT(*) AS accounts,
-                COUNT(*) FILTER (WHERE status = 'breached') AS breached,
-                COUNT(DISTINCT user_id) FILTER (WHERE last_trade_at > now() - ($2 || ' days')::interval) AS active
-           FROM accounts WHERE firm_id = $1`,
-        [ctx.firmId, String(offsetDays)],
+        `WITH bounds AS (SELECT now()-$2::int*interval '1 day' AS lo,now()-$3::int*interval '1 day' AS hi)
+          SELECT count(*) FILTER(WHERE created_at>=lo AND created_at<hi) AS accounts,
+            count(*) FILTER(WHERE status='breached' AND updated_at>=lo AND updated_at<hi) AS breached,
+            count(*) FILTER(WHERE passed_at>=lo AND passed_at<hi) AS passed,
+            (SELECT count(distinct a.user_id) FROM trades tr JOIN accounts a ON (a.id,a.firm_id)=(tr.account_id,tr.firm_id)
+             CROSS JOIN bounds WHERE tr.firm_id=$1 AND tr.opened_at>=lo AND tr.opened_at<hi) AS active
+          FROM accounts CROSS JOIN bounds WHERE firm_id=$1`,
+        [ctx.firmId, offsetDays, offsetDays - days],
       );
-      const x = r.rows[0] as Record<string, string>;
-      return { accounts: Number(x.accounts), breached: Number(x.breached), active: Number(x.active) };
+      const x = r.rows[0];
+      return { accounts: +x.accounts, breached: +x.breached, active: +x.active, passed: +x.passed };
     };
     const [now, prev] = await Promise.all([kpi(days), kpi(days * 2)]);
     const breaches = await client.query(
@@ -54,7 +66,7 @@ tool({
       `SELECT COUNT(*) FILTER (WHERE status = 'pending') AS pending
          FROM prop_reward_requests WHERE firm_id = $1`,
       [ctx.firmId],
-    ).catch(() => ({ rows: [{ pending: '0' }] }));
+    );
     const alerts = await client.query(
       `SELECT COUNT(*) AS n FROM partner_alerts WHERE firm_id = $1 AND status = 'open'`,
       [ctx.firmId],
@@ -67,6 +79,10 @@ tool({
           breached: { current: now.breached, previous: prev.breached, delta: now.breached - prev.breached },
           active_traders: { current: now.active, previous: prev.active, delta: now.active - prev.active },
         },
+        top_changes: (Object.keys(now) as (keyof typeof now)[])
+          .map((k) => ({ metric: k, delta: now[k] - prev[k] }))
+          .sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta)),
+        funnel_changes: { passed: now.passed - prev.passed, started: now.accounts - prev.accounts },
         breaches_in_window: Number(breaches.rows[0]?.n ?? 0),
         rewards_queue_pending: Number(rewards.rows[0]?.pending ?? 0),
         open_alerts: Number(alerts.rows[0]?.n ?? 0),
@@ -80,7 +96,8 @@ tool({
 tool({
   name: 'suggest_breach_risks',
   tier: 'R',
-  description: 'Accounts most likely to breach soon, and why. Score built from drawdown used, recent loss streak and size changes.',
+  description:
+    'Accounts most likely to breach soon, and why. Score built from drawdown used, recent loss streak and size changes.',
   scopeGroups: GROUPS,
   rateClass: 'heavy',
   schema: z.object({
@@ -89,7 +106,11 @@ tool({
   }),
   handler: async (ctx, client, input: { horizon_days: number; limit: number }) => {
     const r = await client.query(
-      `SELECT a.id,
+      `WITH signals AS (SELECT a.id,
+              (SELECT count(*) FROM (SELECT pnl_minor FROM trades tr WHERE tr.firm_id=a.firm_id AND tr.account_id=a.id
+                 AND tr.opened_at>now()-$2::int*interval '1 day' ORDER BY opened_at DESC LIMIT 3) s WHERE pnl_minor<0) AS recent_losses,
+              (SELECT max(size)/nullif(avg(size),0) FROM trades tr WHERE tr.firm_id=a.firm_id AND tr.account_id=a.id
+                 AND tr.opened_at>now()-$2::int*interval '1 day') AS size_ratio,
               CASE WHEN t.soft_daily_drawdown_minor > 0 AND a.daily_start_balance_minor IS NOT NULL
                     THEN GREATEST(0, a.daily_start_balance_minor - a.equity_minor)::numeric / t.soft_daily_drawdown_minor
                     ELSE 0 END AS daily_frac,
@@ -100,8 +121,11 @@ tool({
                 WHERE v.firm_id = a.firm_id AND v.account_id = a.id
                   AND v.created_at > now() - interval '7 days') AS recent_violations
          FROM accounts a JOIN prop_tiers t ON t.id = a.tier_id AND t.firm_id = a.firm_id
-        WHERE a.firm_id = $1 AND a.status = 'active'`,
-      [ctx.firmId],
+        WHERE a.firm_id = $1 AND a.status = 'active'),
+        ranked AS (SELECT *,least(1,greatest(daily_frac,hard_frac)*0.7+least(1,recent_violations/3.0)*0.3+
+         CASE WHEN recent_losses=3 THEN 0.15 ELSE 0 END+CASE WHEN size_ratio>2 THEN 0.1 ELSE 0 END) AS score FROM signals)
+        SELECT * FROM ranked WHERE score>0.3 ORDER BY score DESC,id LIMIT $3`,
+      [ctx.firmId, input.horizon_days, input.limit],
     );
     const scored = r.rows
       .map((x: Record<string, unknown>) => {
@@ -109,8 +133,12 @@ tool({
         const hard = Number(x.hard_frac);
         const recent = Number(x.recent_violations);
         const drawdown = Math.max(daily, hard);
-        const score = Math.min(1, drawdown * 0.7 + Math.min(1, recent / 3) * 0.3);
+        const lossStreak = Number(x.recent_losses) === 3;
+        const sizeSpike = Number(x.size_ratio) > 2;
+        const score = Number(x.score);
         const factors: string[] = [];
+        if (lossStreak) factors.push('three_consecutive_losses');
+        if (sizeSpike) factors.push('size_over_twice_average');
         if (drawdown >= 0.8) factors.push('drawdown_used_over_80_percent');
         else if (drawdown >= 0.5) factors.push('drawdown_used_over_50_percent');
         if (recent > 0) factors.push(`violations_last_7d:${recent}`);
@@ -119,7 +147,12 @@ tool({
       .filter((x) => x.score > 0.3)
       .sort((a, b) => b.score - a.score)
       .slice(0, input.limit);
-    const accRefs = await refsFor(client, ctx.firmId, 'account', scored.map((x) => x.account_id));
+    const accRefs = await refsFor(
+      client,
+      ctx.firmId,
+      'account',
+      scored.map((x) => x.account_id),
+    );
     const rows = scored.map((x) => ({
       account_ref: accRefs.get(x.account_id),
       score: Math.round(x.score * 1000) / 1000,
@@ -151,7 +184,12 @@ tool({
           WHERE firm_id = $1 AND status = 'flagged' ORDER BY created_at DESC LIMIT $2`,
         [ctx.firmId, input.limit],
       );
-      const flagRefs = await refsFor(client, ctx.firmId, 'flag', r.rows.map((x) => Number(x.id)));
+      const flagRefs = await refsFor(
+        client,
+        ctx.firmId,
+        'flag',
+        r.rows.map((x) => Number(x.id)),
+      );
       const memberIds = r.rows.flatMap((x) => (x.member_user_ids as number[] | null) ?? []).map(Number);
       const trdRefs = await refsFor(client, ctx.firmId, 'trader', memberIds);
       rows = r.rows.map((x: Record<string, unknown>) => ({
@@ -159,7 +197,10 @@ tool({
         reason_codes: ['open_copy_trading_flag'],
         evidence: [
           { kind: 'flag', ref: flagRefs.get(Number(x.id)) },
-          ...((x.member_user_ids as number[] | null) ?? []).map((id) => ({ kind: 'trader', ref: trdRefs.get(Number(id)) })),
+          ...((x.member_user_ids as number[] | null) ?? []).map((id) => ({
+            kind: 'trader',
+            ref: trdRefs.get(Number(id)),
+          })),
         ],
       }));
     } else if (input.focus === 'rule_evasion') {
@@ -171,7 +212,12 @@ tool({
           ORDER BY total DESC LIMIT $2`,
         [ctx.firmId, input.limit],
       );
-      const trdRefs = await refsFor(client, ctx.firmId, 'trader', r.rows.map((x) => Number(x.user_id)));
+      const trdRefs = await refsFor(
+        client,
+        ctx.firmId,
+        'trader',
+        r.rows.map((x) => Number(x.user_id)),
+      );
       rows = r.rows.map((x: Record<string, unknown>) => ({
         trader_ref: trdRefs.get(Number(x.user_id)) ?? null,
         reason_codes: [`violations_30d:${Number(x.total)}`, `distinct_rules:${Number(x.distinct_rules)}`],
@@ -185,7 +231,12 @@ tool({
           LIMIT $2`,
         [ctx.firmId, input.limit],
       );
-      const trdRefs = await refsFor(client, ctx.firmId, 'trader', r.rows.map((x) => Number(x.user_id)));
+      const trdRefs = await refsFor(
+        client,
+        ctx.firmId,
+        'trader',
+        r.rows.map((x) => Number(x.user_id)),
+      );
       rows = r.rows.map((x: Record<string, unknown>) => ({
         trader_ref: trdRefs.get(Number(x.user_id)) ?? null,
         reason_codes: ['inactive_over_10d'],
@@ -205,38 +256,46 @@ tool({
   scopeGroups: GROUPS,
   rateClass: 'heavy',
   schema: z.object({ window: windowSchema, group_by: z.enum(['none', 'tier']).default('none') }),
-  handler: async (ctx, client, input: { window: '7d' | '30d' | '90d' }) => {
-    const days = windowToDays(input.window);
-    const stage = async (offsetDays: number) => {
-      const r = await client.query(
-        `SELECT
-           COUNT(*) FILTER (WHERE created_at > now() - ($2 || ' days')::interval) AS bought,
-           COUNT(*) FILTER (WHERE evaluation_phase = 'post-evaluation') AS passed,
-           COUNT(*) FILTER (WHERE status = 'breached' AND created_at > now() - ($2 || ' days')::interval) AS breached
-         FROM accounts WHERE firm_id = $1`,
-        [ctx.firmId, String(offsetDays)],
-      );
-      const x = r.rows[0] as Record<string, string>;
-      return { bought: Number(x.bought), passed: Number(x.passed), breached: Number(x.breached) };
-    };
-    const [now, prev] = await Promise.all([stage(days), stage(days * 2)]);
-    const conv = (a: number, b: number) => (a > 0 ? Math.round((b / a) * 1000) / 1000 : null);
-    const leaks = [
-      {
-        stage: 'evaluation_to_post_evaluation',
-        conversion_now: conv(now.bought, now.passed),
-        conversion_previous: conv(prev.bought, prev.passed),
-        change:
-          conv(now.bought, now.passed) !== null && conv(prev.bought, prev.passed) !== null
-            ? Math.round(((conv(now.bought, now.passed) ?? 0) - (conv(prev.bought, prev.passed) ?? 0)) * 1000) / 1000
-            : null,
-      },
-      {
-        stage: 'breach_before_pass',
-        rate_now: conv(now.bought, now.breached),
-        rate_previous: conv(prev.bought, prev.breached),
-      },
-    ];
+  handler: async (ctx, client, input: { window: '7d' | '30d' | '90d'; group_by: string }) => {
+    const rows = await client.query(
+      `WITH cohort AS (
+      SELECT a.user_id,CASE WHEN $3='tier' THEN t.label END AS label,
+        a.created_at>=now()-$2::int*interval '1 day' AS recent,
+        a.last_trade_at IS NOT NULL AS started,a.target_reached_at IS NOT NULL AS reached,a.passed_at IS NOT NULL AS passed,
+        a.evaluation_phase='post-evaluation' AS post,EXISTS(SELECT FROM prop_reward_requests r WHERE r.firm_id=a.firm_id AND r.account_id=a.id) AS reward
+      FROM accounts a LEFT JOIN prop_tiers t ON (a.tier_id,a.firm_id)=(t.id,t.firm_id)
+      WHERE a.firm_id=$1 AND a.created_at>=now()-2*$2::int*interval '1 day')
+      SELECT label,recent,count(distinct user_id) AS people,ARRAY[count(*),count(*) FILTER(WHERE started),count(*) FILTER(WHERE reached),
+      count(*) FILTER(WHERE passed),count(*) FILTER(WHERE post),count(*) FILTER(WHERE reward)] AS counts FROM cohort GROUP BY 1,2`,
+      [ctx.firmId, windowToDays(input.window), input.group_by],
+    );
+    const leaks = [];
+    for (const row of rows.rows.filter((r) => r.recent)) {
+      const prev = rows.rows.find((r) => !r.recent && r.label === row.label);
+      if (input.group_by === 'tier' && (+row.people < 5 || (prev && +prev.people < 5))) {
+        leaks.push({ label: 'under 5' });
+        continue;
+      }
+      for (const [i, stage] of [
+        'started_trading',
+        'target',
+        'passed',
+        'post_evaluation',
+        'first_reward',
+      ].entries()) {
+        const rate = (v: string[] | undefined) =>
+          v && Number(v[i]) > 0 ? Number(v[i + 1]) / Number(v[i]) : null;
+        const current = rate(row.counts),
+          prior = rate(prev?.counts);
+        leaks.push({
+          label: row.label,
+          stage,
+          conversion_now: current,
+          conversion_previous: prior,
+          change: current != null && prior != null ? current - prior : null,
+        });
+      }
+    }
     return singleResult({ window: input.window, leaks }, 'Funnel leaks', { fieldClasses: ['P3'] });
   },
 });
@@ -244,13 +303,14 @@ tool({
 tool({
   name: 'get_reward_queue_risk',
   tier: 'R',
-  description: 'Reward requests that need a second look: open flag, recent violation, far above peers, new account.',
+  description:
+    'Reward requests that need a second look: open flag, recent violation, far above peers, new account.',
   scopeGroups: GROUPS,
   rateClass: 'heavy',
   schema: z.object({ limit: z.number().int().min(1).max(50).default(10) }),
   handler: async (ctx, client, input: { limit: number }) => {
     const r = await client.query(
-      `SELECT q.id, q.user_id, q.account_id, q.amount_minor, q.requested_at,
+      `SELECT q.id, q.user_id, q.account_id, q.amount_minor, q.requested_at,(SELECT created_at FROM accounts a WHERE a.firm_id=q.firm_id AND a.id=q.account_id) AS opened,
               (SELECT COUNT(*) FROM prop_rule_violations v
                 WHERE v.firm_id = q.firm_id AND v.user_id = q.user_id
                   AND v.created_at > now() - interval '30 days') AS recent_violations,
@@ -264,13 +324,20 @@ tool({
         ORDER BY q.requested_at ASC LIMIT $2`,
       [ctx.firmId, input.limit],
     );
-    const rwdRefs = await refsFor(client, ctx.firmId, 'reward', r.rows.map((x) => Number(x.id)));
+    const rwdRefs = await refsFor(
+      client,
+      ctx.firmId,
+      'reward',
+      r.rows.map((x) => Number(x.id)),
+    );
     const rows = r.rows.map((x: Record<string, unknown>) => {
       const reasons: string[] = [];
       if (Number(x.open_flags) > 0) reasons.push('open_flag');
       if (Number(x.recent_violations) > 0) reasons.push('recent_violation');
-      if (x.avg_paid !== null && Number(x.amount_minor) > 3 * Number(x.avg_paid)) reasons.push('far_above_peers');
-      if (x.requested_at && Date.now() - new Date(String(x.requested_at)).getTime() < 7 * 24 * 3600000) reasons.push('new_account_first_week');
+      if (x.avg_paid !== null && Number(x.amount_minor) > 3 * Number(x.avg_paid))
+        reasons.push('far_above_peers');
+      if (x.opened && Date.now() - new Date(String(x.opened)).getTime() < 7 * 24 * 3600000)
+        reasons.push('new_account_first_week');
       return {
         reward_ref: rwdRefs.get(Number(x.id)),
         reason_codes: reasons.length > 0 ? reasons : ['none'],
@@ -285,7 +352,8 @@ tool({
 tool({
   name: 'suggest_rule_tuning',
   tier: 'R',
-  description: 'Which rules drive breaches and how tight each is. Analysis only — act via propose_rule_change.',
+  description:
+    'Which rules drive breaches and how tight each is. Analysis only — act via propose_rule_change.',
   scopeGroups: GROUPS,
   rateClass: 'heavy',
   schema: z.object({ tier_id: refString('tir').optional(), window: windowSchema }),
@@ -301,7 +369,7 @@ tool({
     }
     const r = await client.query(
       // eslint-disable-next-line no-restricted-syntax -- vetted: only $n placeholders from the param counter are interpolated; all values bound via params[]
-      `SELECT v.rule_type, COUNT(*) AS hits, COUNT(DISTINCT v.account_id) AS accounts
+      `SELECT v.rule_type, COUNT(*) AS hits, COUNT(DISTINCT v.account_id) AS accounts,COUNT(DISTINCT v.account_id) FILTER(WHERE a.passed_at IS NOT NULL) AS passed
          FROM prop_rule_violations v
          LEFT JOIN accounts a ON a.id = v.account_id AND a.firm_id = v.firm_id
         WHERE v.firm_id = $1 AND v.created_at > now() - ($2 || ' days')::interval ${tierClause}
@@ -317,6 +385,7 @@ tool({
           hits: Number(x.hits),
           share_of_breaches: total > 0 ? Math.round((Number(x.hits) / total) * 1000) / 1000 : null,
           accounts_affected: Number(x.accounts),
+          observed_pass_rate: Number(x.accounts) ? Number(x.passed) / Number(x.accounts) : null,
         })),
         note: 'Analysis only. To change a rule, use propose_rule_change; a human approves in the dashboard.',
       },
@@ -329,7 +398,8 @@ tool({
 tool({
   name: 'get_data_quality_report',
   tier: 'R',
-  description: 'Gaps that would make answers wrong: tiers with null limits, accounts without a tier, stale connections, missing timestamps.',
+  description:
+    'Gaps that would make answers wrong: tiers with null limits, accounts without a tier, stale connections, missing timestamps.',
   scopeGroups: GROUPS,
   rateClass: 'heavy',
   schema: z.object({}),
@@ -344,10 +414,15 @@ tool({
       [ctx.firmId],
     );
     const missingTimestamps = await client.query(
-      `SELECT COUNT(*) AS n FROM accounts WHERE firm_id = $1 AND evaluation_phase = 'post-evaluation' AND created_at IS NULL`,
+      `SELECT COUNT(*) AS n FROM accounts WHERE firm_id = $1 AND evaluation_phase = 'post-evaluation' AND passed_at IS NULL`,
       [ctx.firmId],
     );
-    const tierRefs = await refsFor(client, ctx.firmId, 'tier', nullLimits.rows.map((x) => Number(x.id)));
+    const tierRefs = await refsFor(
+      client,
+      ctx.firmId,
+      'tier',
+      nullLimits.rows.map((x) => Number(x.id)),
+    );
     return singleResult(
       {
         tiers_with_null_limits: nullLimits.rows.map((x: Record<string, unknown>) => ({
@@ -356,7 +431,12 @@ tool({
         })),
         accounts_without_tier: Number(noTier.rows[0]?.n ?? 0),
         accounts_missing_phase_timestamps: Number(missingTimestamps.rows[0]?.n ?? 0),
-        stale_connections: [],
+        stale_connections: (
+          await client.query(
+            "SELECT provider,status,last_sync_at FROM connections WHERE firm_id=$1 AND (last_sync_at IS NULL OR last_sync_at<now()-interval '1 day' OR status='offline')",
+            [ctx.firmId],
+          )
+        ).rows,
       },
       'Data quality report',
       { fieldClasses: ['P3'] },

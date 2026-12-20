@@ -18,18 +18,29 @@ import type pg from 'pg';
 const GROUPS = ['group:proposals'];
 
 type Handler = (ctx: FirmContext, client: pg.PoolClient, input: never) => Promise<ToolResult>;
-function tool(def: Omit<Parameters<typeof registerTool>[0], 'handler' | 'inputSchema'> & { schema: z.ZodTypeAny; handler: Handler }) {
+function tool(
+  def: Omit<Parameters<typeof registerTool>[0], 'handler' | 'inputSchema'> & {
+    schema: z.ZodTypeAny;
+    handler: Handler;
+  },
+) {
   registerTool({
-    name: def.name, tier: def.tier, description: def.description,
-    scopeGroups: def.scopeGroups, rateClass: def.rateClass,
-    inputSchema: (def.schema instanceof z.ZodObject ? def.schema.strict() : def.schema),
+    name: def.name,
+    tier: def.tier,
+    description: def.description,
+    scopeGroups: def.scopeGroups,
+    rateClass: def.rateClass,
+    inputSchema: def.schema instanceof z.ZodObject ? def.schema.strict() : def.schema,
     ...(def.refInputs ? { refInputs: def.refInputs } : {}),
     handler: def.handler as never,
   });
 }
 
 const reasonSchema = z.string().min(1).max(1000);
-const evidenceSchema = z.array(z.object({ kind: z.string().max(20), ref: z.string().max(40) })).max(20).optional();
+const evidenceSchema = z
+  .array(z.object({ kind: z.string().min(1).max(20), ref: z.string().max(40) }).strict())
+  .max(20)
+  .optional();
 
 async function propose(
   ctx: FirmContext,
@@ -84,10 +95,38 @@ tool({
   description: 'Propose marking an account as breached. Human approval required (prop.risk).',
   scopeGroups: GROUPS,
   rateClass: 'proposal',
-  schema: z.object({ account_ref: refString('acc'), reason: reasonSchema, evidence_refs: evidenceSchema, expires_in_hours: z.number().int().min(1).max(72).optional(), ...idempotencySchema }),
+  schema: z.object({
+    account_ref: refString('acc'),
+    reason: reasonSchema,
+    evidence_refs: evidenceSchema,
+    expires_in_hours: z.number().int().min(1).max(72).optional(),
+    ...idempotencySchema,
+  }),
   refInputs: { account_ref: 'account' },
-  handler: (ctx, client, input: { account_ref: string; reason: string; evidence_refs?: Array<{ kind: string; ref: string }>; expires_in_hours?: number; idempotency_key?: string }) =>
-    propose(ctx, client, 'propose_account_breach', 'account', 'account', input.account_ref, { reason: input.reason }, input.reason, input.evidence_refs, input.idempotency_key, input.expires_in_hours),
+  handler: (
+    ctx,
+    client,
+    input: {
+      account_ref: string;
+      reason: string;
+      evidence_refs?: Array<{ kind: string; ref: string }>;
+      expires_in_hours?: number;
+      idempotency_key?: string;
+    },
+  ) =>
+    propose(
+      ctx,
+      client,
+      'propose_account_breach',
+      'account',
+      'account',
+      input.account_ref,
+      { reason: input.reason },
+      input.reason,
+      input.evidence_refs,
+      input.idempotency_key,
+      input.expires_in_hours,
+    ),
 });
 
 tool({
@@ -96,10 +135,38 @@ tool({
   description: 'Propose suspending an account. Human approval required (prop.risk).',
   scopeGroups: GROUPS,
   rateClass: 'proposal',
-  schema: z.object({ account_ref: refString('acc'), reason: reasonSchema, evidence_refs: evidenceSchema, expires_in_hours: z.number().int().min(1).max(72).optional(), ...idempotencySchema }),
+  schema: z.object({
+    account_ref: refString('acc'),
+    reason: reasonSchema,
+    evidence_refs: evidenceSchema,
+    expires_in_hours: z.number().int().min(1).max(72).optional(),
+    ...idempotencySchema,
+  }),
   refInputs: { account_ref: 'account' },
-  handler: (ctx, client, input: { account_ref: string; reason: string; evidence_refs?: Array<{ kind: string; ref: string }>; expires_in_hours?: number; idempotency_key?: string }) =>
-    propose(ctx, client, 'propose_account_suspend', 'account', 'account', input.account_ref, { reason: input.reason }, input.reason, input.evidence_refs, input.idempotency_key, input.expires_in_hours),
+  handler: (
+    ctx,
+    client,
+    input: {
+      account_ref: string;
+      reason: string;
+      evidence_refs?: Array<{ kind: string; ref: string }>;
+      expires_in_hours?: number;
+      idempotency_key?: string;
+    },
+  ) =>
+    propose(
+      ctx,
+      client,
+      'propose_account_suspend',
+      'account',
+      'account',
+      input.account_ref,
+      { reason: input.reason },
+      input.reason,
+      input.evidence_refs,
+      input.idempotency_key,
+      input.expires_in_hours,
+    ),
 });
 
 tool({
@@ -108,10 +175,38 @@ tool({
   description: 'Propose removing a lock or suspension. Human approval required (prop.risk).',
   scopeGroups: GROUPS,
   rateClass: 'proposal',
-  schema: z.object({ account_ref: refString('acc'), reason: reasonSchema, evidence_refs: evidenceSchema, expires_in_hours: z.number().int().min(1).max(72).optional(), ...idempotencySchema }),
+  schema: z.object({
+    account_ref: refString('acc'),
+    reason: reasonSchema,
+    evidence_refs: evidenceSchema,
+    expires_in_hours: z.number().int().min(1).max(72).optional(),
+    ...idempotencySchema,
+  }),
   refInputs: { account_ref: 'account' },
-  handler: (ctx, client, input: { account_ref: string; reason: string; evidence_refs?: Array<{ kind: string; ref: string }>; expires_in_hours?: number; idempotency_key?: string }) =>
-    propose(ctx, client, 'propose_account_unlock', 'account', 'account', input.account_ref, { reason: input.reason }, input.reason, input.evidence_refs, input.idempotency_key, input.expires_in_hours),
+  handler: (
+    ctx,
+    client,
+    input: {
+      account_ref: string;
+      reason: string;
+      evidence_refs?: Array<{ kind: string; ref: string }>;
+      expires_in_hours?: number;
+      idempotency_key?: string;
+    },
+  ) =>
+    propose(
+      ctx,
+      client,
+      'propose_account_unlock',
+      'account',
+      'account',
+      input.account_ref,
+      { reason: input.reason },
+      input.reason,
+      input.evidence_refs,
+      input.idempotency_key,
+      input.expires_in_hours,
+    ),
 });
 
 tool({
@@ -120,28 +215,86 @@ tool({
   description: 'Propose cancelling an account. Human approval required (prop.risk).',
   scopeGroups: GROUPS,
   rateClass: 'proposal',
-  schema: z.object({ account_ref: refString('acc'), reason: reasonSchema, evidence_refs: evidenceSchema, expires_in_hours: z.number().int().min(1).max(72).optional(), ...idempotencySchema }),
+  schema: z.object({
+    account_ref: refString('acc'),
+    reason: reasonSchema,
+    evidence_refs: evidenceSchema,
+    expires_in_hours: z.number().int().min(1).max(72).optional(),
+    ...idempotencySchema,
+  }),
   refInputs: { account_ref: 'account' },
-  handler: (ctx, client, input: { account_ref: string; reason: string; evidence_refs?: Array<{ kind: string; ref: string }>; expires_in_hours?: number; idempotency_key?: string }) =>
-    propose(ctx, client, 'propose_account_cancel', 'account', 'account', input.account_ref, { reason: input.reason }, input.reason, input.evidence_refs, input.idempotency_key, input.expires_in_hours),
+  handler: (
+    ctx,
+    client,
+    input: {
+      account_ref: string;
+      reason: string;
+      evidence_refs?: Array<{ kind: string; ref: string }>;
+      expires_in_hours?: number;
+      idempotency_key?: string;
+    },
+  ) =>
+    propose(
+      ctx,
+      client,
+      'propose_account_cancel',
+      'account',
+      'account',
+      input.account_ref,
+      { reason: input.reason },
+      input.reason,
+      input.evidence_refs,
+      input.idempotency_key,
+      input.expires_in_hours,
+    ),
 });
 
 tool({
   name: 'propose_account_reset',
   tier: 'P',
-  description: 'Propose resetting a simulated prop firm account (new balance, clear lock and counters). Human approval required (prop.risk).',
+  description:
+    'Propose resetting a simulated prop firm account (new balance, clear lock and counters). Human approval required (prop.risk).',
   scopeGroups: GROUPS,
   rateClass: 'proposal',
-  schema: z.object({ account_ref: refString('acc'), reason: reasonSchema, evidence_refs: evidenceSchema, expires_in_hours: z.number().int().min(1).max(72).optional(), ...idempotencySchema }),
+  schema: z.object({
+    account_ref: refString('acc'),
+    reason: reasonSchema,
+    evidence_refs: evidenceSchema,
+    expires_in_hours: z.number().int().min(1).max(72).optional(),
+    ...idempotencySchema,
+  }),
   refInputs: { account_ref: 'account' },
-  handler: (ctx, client, input: { account_ref: string; reason: string; evidence_refs?: Array<{ kind: string; ref: string }>; expires_in_hours?: number; idempotency_key?: string }) =>
-    propose(ctx, client, 'propose_account_reset', 'account', 'account', input.account_ref, { reason: input.reason }, input.reason, input.evidence_refs, input.idempotency_key, input.expires_in_hours),
+  handler: (
+    ctx,
+    client,
+    input: {
+      account_ref: string;
+      reason: string;
+      evidence_refs?: Array<{ kind: string; ref: string }>;
+      expires_in_hours?: number;
+      idempotency_key?: string;
+    },
+  ) =>
+    propose(
+      ctx,
+      client,
+      'propose_account_reset',
+      'account',
+      'account',
+      input.account_ref,
+      { reason: input.reason },
+      input.reason,
+      input.evidence_refs,
+      input.idempotency_key,
+      input.expires_in_hours,
+    ),
 });
 
 tool({
   name: 'propose_trader_ban',
   tier: 'P',
-  description: "Propose banning or suspending a trader across the firm's accounts only. Human approval required (users.suspend, firm-scoped).",
+  description:
+    "Propose banning or suspending a trader across the firm's accounts only. Human approval required (users.suspend, firm-scoped).",
   scopeGroups: GROUPS,
   rateClass: 'proposal',
   schema: z.object({
@@ -153,20 +306,74 @@ tool({
     ...idempotencySchema,
   }),
   refInputs: { trader_ref: 'trader' },
-  handler: (ctx, client, input: { trader_ref: string; scope: string; reason: string; evidence_refs?: Array<{ kind: string; ref: string }>; expires_in_hours?: number; idempotency_key?: string }) =>
-    propose(ctx, client, 'propose_trader_ban', 'trader', 'trader', input.trader_ref, { scope: input.scope, reason: input.reason }, input.reason, input.evidence_refs, input.idempotency_key, input.expires_in_hours),
+  handler: (
+    ctx,
+    client,
+    input: {
+      trader_ref: string;
+      scope: string;
+      reason: string;
+      evidence_refs?: Array<{ kind: string; ref: string }>;
+      expires_in_hours?: number;
+      idempotency_key?: string;
+    },
+  ) =>
+    propose(
+      ctx,
+      client,
+      'propose_trader_ban',
+      'trader',
+      'trader',
+      input.trader_ref,
+      { scope: input.scope, reason: input.reason },
+      input.reason,
+      input.evidence_refs,
+      input.idempotency_key,
+      input.expires_in_hours,
+    ),
 });
 
 tool({
   name: 'propose_reward_approval',
   tier: 'P',
-  description: 'Propose approving a reward request. Human approval required (prop.<rewards>). Sending and marking as paid stay separate human steps with no tool.',
+  description:
+    'Propose approving a reward request. Human approval required (prop.<rewards>). Sending and marking as paid stay separate human steps with no tool.',
   scopeGroups: GROUPS,
   rateClass: 'proposal',
-  schema: z.object({ reward_ref: refString('rwd'), note: z.string().max(500).optional(), reason: reasonSchema, evidence_refs: evidenceSchema, expires_in_hours: z.number().int().min(1).max(168).optional(), ...idempotencySchema }),
+  schema: z.object({
+    reward_ref: refString('rwd'),
+    note: z.string().max(500).optional(),
+    reason: reasonSchema,
+    evidence_refs: evidenceSchema,
+    expires_in_hours: z.number().int().min(1).max(168).optional(),
+    ...idempotencySchema,
+  }),
   refInputs: { reward_ref: 'reward' },
-  handler: (ctx, client, input: { reward_ref: string; note?: string; reason: string; evidence_refs?: Array<{ kind: string; ref: string }>; expires_in_hours?: number; idempotency_key?: string }) =>
-    propose(ctx, client, 'propose_reward_approval', 'reward', 'reward', input.reward_ref, { reason: input.reason, ...(input.note ? { note: input.note } : {}) }, input.reason, input.evidence_refs, input.idempotency_key, input.expires_in_hours),
+  handler: (
+    ctx,
+    client,
+    input: {
+      reward_ref: string;
+      note?: string;
+      reason: string;
+      evidence_refs?: Array<{ kind: string; ref: string }>;
+      expires_in_hours?: number;
+      idempotency_key?: string;
+    },
+  ) =>
+    propose(
+      ctx,
+      client,
+      'propose_reward_approval',
+      'reward',
+      'reward',
+      input.reward_ref,
+      { reason: input.reason, ...(input.note ? { note: input.note } : {}) },
+      input.reason,
+      input.evidence_refs,
+      input.idempotency_key,
+      input.expires_in_hours,
+    ),
 });
 
 tool({
@@ -175,36 +382,102 @@ tool({
   description: 'Propose rejecting a reward request. Human approval required (prop.<rewards>).',
   scopeGroups: GROUPS,
   rateClass: 'proposal',
-  schema: z.object({ reward_ref: refString('rwd'), rejection_reason: z.string().min(1).max(500), reason: reasonSchema, evidence_refs: evidenceSchema, expires_in_hours: z.number().int().min(1).max(168).optional(), ...idempotencySchema }),
+  schema: z.object({
+    reward_ref: refString('rwd'),
+    rejection_reason: z.string().min(1).max(500),
+    reason: reasonSchema,
+    evidence_refs: evidenceSchema,
+    expires_in_hours: z.number().int().min(1).max(168).optional(),
+    ...idempotencySchema,
+  }),
   refInputs: { reward_ref: 'reward' },
-  handler: (ctx, client, input: { reward_ref: string; rejection_reason: string; reason: string; evidence_refs?: Array<{ kind: string; ref: string }>; expires_in_hours?: number; idempotency_key?: string }) =>
-    propose(ctx, client, 'propose_reward_rejection', 'reward', 'reward', input.reward_ref, { reason: input.reason, rejection_reason: input.rejection_reason }, input.reason, input.evidence_refs, input.idempotency_key, input.expires_in_hours),
+  handler: (
+    ctx,
+    client,
+    input: {
+      reward_ref: string;
+      rejection_reason: string;
+      reason: string;
+      evidence_refs?: Array<{ kind: string; ref: string }>;
+      expires_in_hours?: number;
+      idempotency_key?: string;
+    },
+  ) =>
+    propose(
+      ctx,
+      client,
+      'propose_reward_rejection',
+      'reward',
+      'reward',
+      input.reward_ref,
+      { reason: input.reason, rejection_reason: input.rejection_reason },
+      input.reason,
+      input.evidence_refs,
+      input.idempotency_key,
+      input.expires_in_hours,
+    ),
 });
 
 tool({
   name: 'propose_sim_live_decision',
   tier: 'P',
-  description: "Propose approving or declining an account's move to the next phase. Human approval required (prop.<rewards>).",
+  description:
+    "Propose approving or declining an account's move to the next phase. Human approval required (prop.<rewards>).",
   scopeGroups: GROUPS,
   rateClass: 'proposal',
-  schema: z.object({ account_ref: refString('acc'), decision: z.enum(['approve', 'decline']), reason: reasonSchema, evidence_refs: evidenceSchema, expires_in_hours: z.number().int().min(1).max(168).optional(), ...idempotencySchema }),
+  schema: z.object({
+    account_ref: refString('acc'),
+    decision: z.enum(['approve', 'decline']),
+    reason: reasonSchema,
+    evidence_refs: evidenceSchema,
+    expires_in_hours: z.number().int().min(1).max(168).optional(),
+    ...idempotencySchema,
+  }),
   refInputs: { account_ref: 'account' },
-  handler: (ctx, client, input: { account_ref: string; decision: string; reason: string; evidence_refs?: Array<{ kind: string; ref: string }>; expires_in_hours?: number; idempotency_key?: string }) =>
-    propose(ctx, client, 'propose_sim_live_decision', 'account', 'account', input.account_ref, { decision: input.decision, reason: input.reason }, input.reason, input.evidence_refs, input.idempotency_key, input.expires_in_hours),
+  handler: (
+    ctx,
+    client,
+    input: {
+      account_ref: string;
+      decision: string;
+      reason: string;
+      evidence_refs?: Array<{ kind: string; ref: string }>;
+      expires_in_hours?: number;
+      idempotency_key?: string;
+    },
+  ) =>
+    propose(
+      ctx,
+      client,
+      'propose_sim_live_decision',
+      'account',
+      'account',
+      input.account_ref,
+      { decision: input.decision, reason: input.reason },
+      input.reason,
+      input.evidence_refs,
+      input.idempotency_key,
+      input.expires_in_hours,
+    ),
 });
 
 tool({
   name: 'propose_rule_change',
   tier: 'P',
-  description: "Propose editing one field on a tier's rules with an effective date. Human approval required (prop.rules, admin or super only).",
+  description:
+    "Propose editing one field on a tier's rules with an effective date. Human approval required (prop.rules, admin or super only).",
   scopeGroups: GROUPS,
   rateClass: 'proposal',
   schema: z.object({
     tier_id: refString('tir'),
     field: z.enum([
-      'soft_daily_drawdown_limit_minor', 'hard_loss_limit_minor',
-      'min_seconds_between_trades', 'hedging_allowed', 'news_lockout_minutes',
-      'purchase_price_minor', 'reset_price_minor',
+      'soft_daily_drawdown_limit_minor',
+      'hard_loss_limit_minor',
+      'min_seconds_between_trades',
+      'hedging_allowed',
+      'news_lockout_minutes',
+      'purchase_price_minor',
+      'reset_price_minor',
     ]),
     new_value: z.union([z.number(), z.boolean()]),
     effective_from: z.string().datetime().optional(),
@@ -214,26 +487,71 @@ tool({
     ...idempotencySchema,
   }),
   refInputs: { tier_id: 'tier' },
-  handler: (ctx, client, input: { tier_id: string; field: string; new_value: number | boolean; effective_from?: string; reason: string; evidence_refs?: Array<{ kind: string; ref: string }>; expires_in_hours?: number; idempotency_key?: string }) =>
-    propose(ctx, client, 'propose_rule_change', 'tier', 'tier', input.tier_id, { field: input.field, new_value: input.new_value, effective_from: input.effective_from ?? null, reason: input.reason }, input.reason, input.evidence_refs, input.idempotency_key, input.expires_in_hours),
+  handler: (
+    ctx,
+    client,
+    input: {
+      tier_id: string;
+      field: string;
+      new_value: number | boolean;
+      effective_from?: string;
+      reason: string;
+      evidence_refs?: Array<{ kind: string; ref: string }>;
+      expires_in_hours?: number;
+      idempotency_key?: string;
+    },
+  ) =>
+    propose(
+      ctx,
+      client,
+      'propose_rule_change',
+      'tier',
+      'tier',
+      input.tier_id,
+      {
+        field: input.field,
+        new_value: input.new_value,
+        effective_from: input.effective_from ?? null,
+        reason: input.reason,
+      },
+      input.reason,
+      input.evidence_refs,
+      input.idempotency_key,
+      input.expires_in_hours,
+    ),
 });
 
 tool({
   name: 'propose_flag_creation',
   tier: 'P',
-  description: 'Propose turning a review finding into a copy trading flag for human follow-up. Human approval required (prop.risk).',
+  description:
+    'Propose turning a review finding into a copy trading flag for human follow-up. Human approval required (prop.risk).',
   scopeGroups: GROUPS,
   rateClass: 'proposal',
   schema: z.object({
     trader_refs: z.array(refString('trd')).min(1).max(20),
     pattern: z.string().min(1).max(200),
-    evidence_refs: z.array(z.object({ kind: z.string().max(20), ref: z.string().max(40) })).min(1).max(20),
+    evidence_refs: z
+      .array(z.object({ kind: z.string().min(1).max(20), ref: z.string().max(40) }).strict())
+      .min(1)
+      .max(20),
     reason: reasonSchema,
     expires_in_hours: z.number().int().min(1).max(336).optional(),
     ...idempotencySchema,
   }),
   refInputs: { trader_refs: 'trader' },
-  handler: async (ctx, client, input: { trader_refs: string[]; pattern: string; evidence_refs: Array<{ kind: string; ref: string }>; reason: string; expires_in_hours?: number; idempotency_key?: string }) => {
+  handler: async (
+    ctx,
+    client,
+    input: {
+      trader_refs: string[];
+      pattern: string;
+      evidence_refs: Array<{ kind: string; ref: string }>;
+      reason: string;
+      expires_in_hours?: number;
+      idempotency_key?: string;
+    },
+  ) => {
     const internalIds: number[] = [];
     for (const ref of input.trader_refs) {
       internalIds.push(await resolveRef(client, ctx.firmId, 'trader', ref));
@@ -245,7 +563,12 @@ tool({
       targetKind: 'trader',
       targetRef: input.trader_refs[0]!,
       targetInternalId: internalIds[0]!,
-      params: { trader_refs: input.trader_refs, member_internal_ids: internalIds, pattern: input.pattern, reason: input.reason },
+      params: {
+        trader_refs: input.trader_refs,
+        member_internal_ids: internalIds,
+        pattern: input.pattern,
+        reason: input.reason,
+      },
       rationale: input.reason,
       evidenceRefs: input.evidence_refs,
       ...(input.idempotency_key !== undefined ? { idempotencyKey: input.idempotency_key } : {}),
@@ -264,7 +587,8 @@ tool({
 tool({
   name: 'propose_flag_resolution',
   tier: 'P',
-  description: 'Propose clearing or confirming an existing copy trading flag. Human approval required (prop.risk).',
+  description:
+    'Propose clearing or confirming an existing copy trading flag. Human approval required (prop.risk).',
   scopeGroups: GROUPS,
   rateClass: 'proposal',
   schema: z.object({
@@ -277,8 +601,32 @@ tool({
     ...idempotencySchema,
   }),
   refInputs: { flag_ref: 'flag' },
-  handler: (ctx, client, input: { flag_ref: string; resolution: string; notes?: string; reason: string; evidence_refs?: Array<{ kind: string; ref: string }>; expires_in_hours?: number; idempotency_key?: string }) =>
-    propose(ctx, client, 'propose_flag_resolution', 'flag', 'flag', input.flag_ref, { resolution: input.resolution, notes: input.notes ?? null, reason: input.reason }, input.reason, input.evidence_refs, input.idempotency_key, input.expires_in_hours),
+  handler: (
+    ctx,
+    client,
+    input: {
+      flag_ref: string;
+      resolution: string;
+      notes?: string;
+      reason: string;
+      evidence_refs?: Array<{ kind: string; ref: string }>;
+      expires_in_hours?: number;
+      idempotency_key?: string;
+    },
+  ) =>
+    propose(
+      ctx,
+      client,
+      'propose_flag_resolution',
+      'flag',
+      'flag',
+      input.flag_ref,
+      { resolution: input.resolution, notes: input.notes ?? null, reason: input.reason },
+      input.reason,
+      input.evidence_refs,
+      input.idempotency_key,
+      input.expires_in_hours,
+    ),
 });
 
 // Withdraw is an L-tier action, not a P tool (spec 3.4 table).
@@ -288,7 +636,11 @@ tool({
   description: 'Withdraw a pending proposal the assistant made.',
   scopeGroups: ['group:actions', 'group:proposals'],
   rateClass: 'action',
-  schema: z.object({ proposal_ref: refString('prp'), note: z.string().max(500).optional(), ...idempotencySchema }),
+  schema: z.object({
+    proposal_ref: refString('prp'),
+    note: z.string().max(500).optional(),
+    ...idempotencySchema,
+  }),
   refInputs: { proposal_ref: 'proposal' },
   handler: async (ctx, client, input: { proposal_ref: string }) => {
     const r = await client.query(
