@@ -52,3 +52,19 @@ jobs:
           DATABASE_URL: postgres://test:test@localhost:5432/kairos_mcp_test
           MCP_KEY_PEPPER: ci-pepper-0123456789abcdef
       - run: npm run build
+
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Start isolated stack and check listener with non-owner logins
+        run: |
+          docker compose up -d --build
+          curl --retry 20 --retry-connrefused --retry-delay 2 --fail http://127.0.0.1:8080/healthz
+          status=$(curl -sS -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:8080/mcp)
+          test "$status" = 401
+          docker compose exec -T postgres psql -U app -d kairos_mcp_test -Atc 'SELECT count(*) FROM mcp_auth_events' | grep -qx 1
+      - if: failure()
+        run: docker compose logs
+      - if: always()
+        run: docker compose down

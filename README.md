@@ -31,6 +31,10 @@ Use the role-specific URLs for shared connector modules in the host as well. Con
 
 After building, run `node scripts/audit.mjs` with the maintenance URL and pepper. Compare daily heads with independently protected prior records and send output to retention-locked storage. Legacy chains require separate review. The optional `--prune` mode deletes eligible data and is not part of startup. Do not schedule it until archival, retention and recovery procedures have been approved.
 
+## Local container smoke test
+
+Run `docker compose up --build -d` for an empty loopback-only fixture (PostgreSQL on 55432, MCP on 8080). The migration and login setup services finish before the listener starts. The listener uses two unprivileged logins, not the migration owner. Verify `GET /healthz` and an unauthenticated `POST /mcp` (401). This image is only the connector process; install the dashboard module and its assets separately in the host. Stop the stack with `docker compose down`.
+
 ## Reproducible checks
 
 - `npm run lint && npm run typecheck && npm run build` checks service code. `npm test` without database settings is **unit only**.

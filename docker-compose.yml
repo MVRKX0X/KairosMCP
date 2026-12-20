@@ -1,29 +1,48 @@
-# Local development stack: a Postgres 16 to run migrations and the test suite
-# against a real database with RLS enabled (spec section 9).
+# Disposable local stack only. Do not reuse these credentials outside Compose.
 services:
   postgres:
     image: postgres:16-alpine
     environment:
-      POSTGRES_DB: kairos
+      POSTGRES_DB: kairos_mcp_test
       POSTGRES_USER: app
       POSTGRES_PASSWORD: localdev
     ports:
-      - "5432:5432"
+      - "127.0.0.1:55432:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U app -d kairos"]
+      test: ["CMD-SHELL", "pg_isready -U app -d kairos_mcp_test"]
       interval: 2s
       timeout: 3s
       retries: 30
 
-  partner-mcp:
+  migrate:
     build: .
     depends_on:
       postgres:
         condition: service_healthy
     environment:
-      DATABASE_URL: postgres://app:localdev@postgres:5432/kairos
+      DATABASE_URL: postgres://app:localdev@postgres:5432/kairos_mcp_test
+    command: ["node", "scripts/migrate.mjs"]
+
+  local-roles:
+    image: postgres:16-alpine
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      PGPASSWORD: localdev
+    volumes:
+      - ./tests/compose-roles.sql:/roles.sql:ro
+    command: ["psql", "-h", "postgres", "-U", "app", "-d", "kairos_mcp_test", "-v", "ON_ERROR_STOP=1", "-f", "/roles.sql"]
+
+  partner-mcp:
+    build: .
+    depends_on:
+      local-roles:
+        condition: service_completed_successfully
+    environment:
+      READ_DATABASE_URL: postgres://local_reader:local-read@postgres:5432/kairos_mcp_test
+      WRITE_DATABASE_URL: postgres://local_writer:local-write@postgres:5432/kairos_mcp_test
       MCP_KEY_PEPPER: local-dev-pepper-not-for-production
-      INTERNAL_SERVICE_TOKEN: local-dev-internal-token
       PORT: "8080"
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
