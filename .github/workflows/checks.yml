@@ -60,7 +60,9 @@ jobs:
       - name: Start isolated stack and check listener with non-owner logins
         run: |
           docker compose up -d --build
-          curl --retry 20 --retry-connrefused --retry-delay 2 --fail http://127.0.0.1:8080/healthz
+          # Docker can reset a connection while the listener is still starting.
+          # Retry only the idempotent readiness probe, never the POST.
+          curl --retry 20 --retry-all-errors --retry-delay 2 --max-time 3 --retry-max-time 45 --fail http://127.0.0.1:8080/healthz
           status=$(curl -sS -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:8080/mcp)
           test "$status" = 401
           docker compose exec -T postgres psql -U app -d kairos_mcp_test -Atc 'SELECT count(*) FROM mcp_auth_events' | grep -qx 1
